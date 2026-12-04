@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hunter / bugs</title>
+<link rel="stylesheet" href="/workbench.css">
+<style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden}
+#wb-team-score{position:fixed;top:max(12px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));display:grid;gap:6px;pointer-events:none;font-variant-numeric:tabular-nums}
+.panels{display:flex;gap:6px}
+.side{min-width:90px;padding:8px 12px;border-radius:12px;border:1px solid #ffffffcb;background:#ffffff8c;backdrop-filter:blur(5px) saturate(115%)}
+h2{margin:0 0 5px;font:650 16px/1.1 Inter,system-ui,sans-serif;color:#294e6c}
+.side:last-child h2{color:#466840}
+dl{display:flex;gap:15px;margin:0}dt,.details{font-size:11px;color:#52616a}
+dd{margin:0;font:650 20px/1.2 Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.details{margin:0;padding:0 4px;line-height:1.55}.details span+span{margin-left:8px}
+#wb-shots i{background:rgba(45,94,122,.63)}
+#wb-shots i.drone-pellet{left:-6px;top:-0.75px;width:6px;height:1.5px}
+</style>
+<main id="wb-team-score" aria-label="对局统计">
+<div class="panels">
+<section class="side"><h2>hunter</h2><dl><div><dt>击杀</dt><dd id="total">0</dd></div><div><dt>死亡</dt><dd id="hunter-deaths">0</dd></div></dl></section>
+<section class="side"><h2>bugs</h2><dl><div><dt>击杀</dt><dd id="bug-kills">0</dd></div><div><dt>死亡</dt><dd id="bug-deaths">0</dd></div></dl></section>
+</div>
+<p class="details"><span id="formation-mode"></span><span id="online">在线 3 / 3</span><span id="hunter-moves"></span><br>hunter 击杀 · 近 10 秒 <b id="ten">0</b> / 近 30 秒 <b id="thirty">0</b> · 累计编队连击 <b id="combos">0</b></p>
+</main>
+<div id="wb-shots" aria-hidden="true"></div>
+<script src="/arena-config.js"></script>
+<script>
+const fleet = [];
+for (let i=0; i<bugCount+3; i++) {
+  const canvas=document.createElement('canvas');
+  canvas.className=i<bugCount-1 ? 'wb-bug' : i===bugCount-1 ? 'wb-bug wb-amoeba' : 'wb-drone';
+  canvas.setAttribute('aria-hidden','true');
+  document.body.append(canvas);
+  if(i>=bugCount) fleet.push(canvas);
+}
+const recent=[], board=document.getElementById('wb-team-score');
+let hunterKills=0, bugKills=0, combos=0;
+function showScore() {
+  const now=performance.now();
+  while(recent.length && recent[0]<=now-30000) recent.shift();
+  document.getElementById('ten').textContent=recent.filter(t=>t>now-10000).length;
+  document.getElementById('thirty').textContent=recent.length;
+  document.getElementById('total').textContent=hunterKills;
+  document.getElementById('combos').textContent=combos;
+  document.getElementById('bug-deaths').textContent=hunterKills;
+  document.getElementById('bug-kills').textContent=bugKills;
+  document.getElementById('hunter-deaths').textContent=bugKills;
+  document.getElementById('online').textContent='在线 '+fleet.filter(d=>!d.classList.contains('is-down')).length+' / 3';
+}
+board.addEventListener('wb-bug-caught',event=>{
+  hunterKills++;
+  if(event.detail?.combo) combos++;
+  recent.push(performance.now());
+  showScore();
+});
+board.addEventListener('wb-drone-down',()=>{
+  bugKills++;
+  showScore();
+});
+setInterval(showScore,250);
+</script>
+<script src="/team_policy.js"></script>
+<script src="/formation_view.js"></script>
+<script src="/workbench_bug.js"></script>
+</html>

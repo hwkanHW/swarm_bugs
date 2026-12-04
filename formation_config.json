@@ -1,0 +1,20 @@
+{
+  "updates": 2000,
+  "bug_count": 36,
+  "envs": 100,
+  "train_seconds": 120,
+  "workers": 8,
+  "epochs": 4,
+  "learning_rate": 0.001,
+  "clip_ratio": 0.2,
+  "death_penalty": 15.0,
+  "death_level_weight": 1.0,
+  "formation_combo_bonus": 1.0,
+  "teammate_death_weight": 0.3,
+  "multi_down_penalty_per_s": 2.0,
+  "save_interval": 50,
+  "seed": 7,
+  "eval_rounds": 64,
+  "eval_seconds": 10,
+  "eval_report_every": 30
+}
