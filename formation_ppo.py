@@ -1,4 +1,4 @@
-"""PPO for a single two-choice formation decision per game second."""
+"""PPO target poses for three independently controlled arcade sprites."""
 import argparse
 import math
 import json
@@ -14,20 +14,44 @@ from pathlib import Path
 
 import torch
 from torch import nn
-from torch.distributions import Categorical
+from torch.distributions import Bernoulli, Categorical, Independent, Normal
 
 ROOT = Path(__file__).resolve().parent
 FOLDER = ROOT / "checkpoints" / "hunters"
-TEAM_FEATURES = 28
-HUNTER_FEATURES = 42
+TEAM_FEATURES = 34
+HUNTER_FEATURES = 92
+POSE_FEATURES = 121
+OBSERVATION_PROFILES = ('full', 'reduced', 'compact', 'bugs6', 'shots5', 'history2')
+CONTROL_RATES = tuple(hz for hz in range(1, 61) if 60 % hz == 0)
+
+
+def pose_input_indices(profile, abilities=False):
+    # Canonical fields are [team 34, local 121, own x/y, optional ability state 3].
+    extra = [157, 158, 159] if abilities else []
+    if profile == 'full':
+        return list(range(157)) + extra
+    if profile not in OBSERVATION_PROFILES:
+        raise ValueError(f'Unknown observation profile: {profile}')
+    team = [i for i in range(TEAM_FEATURES) if i not in (2, 3, 6, 7, 19, 20, 21)]
+    bugs = 6 if profile in ('bugs6', 'compact') else 10
+    shots = 5 if profile in ('shots5', 'compact') else 10
+    history = 2 if profile in ('history2', 'compact') else 4
+    # Keep the latest history snapshots, own motion and complete object slots.
+    local = [0, *range(18-4*history, 21), *range(21, 21+3*bugs), *range(51, 51+7*shots)]
+    return team + [TEAM_FEATURES+i for i in local] + [155, 156] + extra
 
 
 class Games:
-    def __init__(self, workers=1, bug_count=19):
+    def __init__(self, workers=1, bug_count=19, optimized=False, abilities=False, control_hz=1, reactive_control=False):
+        if type(control_hz) is not int or control_hz not in CONTROL_RATES:
+            raise ValueError('control_hz must be a positive integer divisor of 60')
         self.bug_count = bug_count
         self.limit = workers
         self.workers = []
         self.batch_size = 0
+        self.observation_mode = 'abilities' if abilities else 'optimized' if optimized else 'legacy'
+        self.control_hz = control_hz
+        self.reactive_control = reactive_control
 
     def __enter__(self):
         return self
@@ -54,7 +78,8 @@ class Games:
             raise ValueError("empty game batch")
         while len(self.workers) < count:
             self.workers.append(subprocess.Popen(
-                ["node", str(ROOT / "formation_worker.cjs"), str(self.bug_count)],
+                ["node", str(ROOT / "formation_worker.cjs"), str(self.bug_count), self.observation_mode,
+                 str(self.control_hz), 'reactive' if self.reactive_control else 'target'],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
         key, items = ("seeds", seeds) if seeds is not None else ("actions", actions)
         # Submit every shard before reading any replies. Each pipe drives a distinct CPU process.
@@ -78,7 +103,7 @@ class Games:
 class TeamPolicy(nn.Module):
     def __init__(self, team_features=TEAM_FEATURES):
         super().__init__()
-        if team_features not in (10, 22, TEAM_FEATURES):
+        if team_features not in (10, 22, 28, TEAM_FEATURES):
             raise ValueError(f"Unsupported team observation size {team_features}")
         self.hidden = nn.Linear(team_features, 32)
         self.actor = nn.Linear(32, 2)
@@ -86,9 +111,9 @@ class TeamPolicy(nn.Module):
         nn.init.orthogonal_(self.actor.weight, gain=.01)
         nn.init.zeros_(self.actor.bias)
 
-        hunter_features = {10: 5, 22: 16, TEAM_FEATURES: HUNTER_FEATURES}[team_features]
+        hunter_features = {10: 5, 22: 16, 28: HUNTER_FEATURES, TEAM_FEATURES: HUNTER_FEATURES}[team_features]
         self.local_hidden = nn.Linear(team_features + hunter_features, 32)
-        self.local_actor = nn.Linear(32, 6 if team_features == TEAM_FEATURES else 3)
+        self.local_actor = nn.Linear(32, 6 if team_features >= 28 else 3)
         self.local_value = nn.Linear(32, 1)
         nn.init.orthogonal_(self.local_actor.weight, gain=.01)
         nn.init.zeros_(self.local_actor.bias)
@@ -120,12 +145,196 @@ class TeamPolicy(nn.Module):
         return Categorical(logits=logits), values
 
     def load_policy_weights(self, state):
+        state = dict(state)
+        old_team = state['hidden.weight'].shape[1]
+        new_team = self.hidden.in_features
+        if old_team == 28 and new_team == TEAM_FEATURES:
+            # Insert heading columns after the original team fields. Initialize
+            # them at zero so old checkpoint predictions are preserved.
+            state['hidden.weight'] = nn.functional.pad(state['hidden.weight'], (0, new_team-old_team))
         key = "local_hidden.weight"
-        if self.hidden.in_features == TEAM_FEATURES and key in state and state[key].shape[1] == 44:
-            # Start with identical predictions, then learn weights for the extra observations.
-            extra = self.local_hidden.in_features - state[key].shape[1]
-            state = {**state, key: nn.functional.pad(state[key], (0, extra))}
+        if key in state and new_team >= 28:
+            weight = state[key]
+            local = weight[:, old_team:]
+            if local.shape[1] not in (16, 42, HUNTER_FEATURES):
+                raise ValueError('Unsupported local observation layout')
+            team = nn.functional.pad(weight[:, :old_team], (0, new_team-old_team))
+            local = nn.functional.pad(local, (0, HUNTER_FEATURES-local.shape[1]))
+            state[key] = torch.cat((team, local), -1)
         self.load_state_dict(state, strict=not self.legacy)
+
+
+class PoseActionDistribution:
+    def __init__(self, continuous, choices):
+        self.continuous = continuous
+        self.choices = choices
+
+    def sample(self):
+        return torch.cat((self.continuous.sample(), self.choices.sample()), -1)
+
+    @property
+    def mean(self):
+        # Greedy binary decisions accompany the continuous policy mean.
+        bits = (self.choices.base_dist.probs > .5).to(self.continuous.mean.dtype)
+        return torch.cat((self.continuous.mean, bits), -1)
+
+    def log_prob(self, action):
+        return self.continuous.log_prob(action[..., :4]) + self.choices.log_prob(action[..., 4:])
+
+    def entropy(self):
+        return self.continuous.entropy() + self.choices.entropy()
+
+
+class PosePolicy(nn.Module):
+    legacy = False
+
+    def __init__(self, optimized=True, profile='reduced', version=None, control_hz=None, reactive_control=None):
+        super().__init__()
+        self.optimized = optimized
+        self.version = version if version is not None else 5 if optimized else 1
+        hz = control_hz if control_hz is not None else 1
+        if type(hz) is not int or hz not in CONTROL_RATES:
+            raise ValueError('control_hz must be a positive integer divisor of 60')
+        self.register_buffer('control_hz', torch.tensor(hz))
+        reactive = reactive_control if reactive_control is not None else version is None and optimized
+        self.register_buffer('reactive_control', torch.tensor(int(reactive)))
+        self.local_features = POSE_FEATURES if optimized else HUNTER_FEATURES
+        if self.version >= 4:
+            self.local_features += 3
+        self.register_buffer('observation_version', torch.tensor(self.version))
+        inputs = TEAM_FEATURES + self.local_features
+        if self.version >= 3:
+            indices = pose_input_indices(profile, abilities=self.version >= 4)
+            self.register_buffer('input_indices', torch.tensor(indices))
+            self.register_buffer('observation_profile', torch.tensor(OBSERVATION_PROFILES.index(profile)))
+            inputs = len(indices)
+        self.local_hidden = nn.Linear(inputs, 32)
+        continuous_outputs = 2 if self.version >= 5 else 4 if optimized else 3
+        self.pose_actor = nn.Linear(32, 6 if self.version == 4 else continuous_outputs)
+        self.pose_log_std = nn.Parameter(torch.full((continuous_outputs,), -.7))
+        self.local_value = nn.Linear(32, 1)
+        nn.init.orthogonal_(self.pose_actor.weight, gain=.01)
+        nn.init.zeros_(self.pose_actor.bias)
+        if optimized and self.version < 5:
+            with torch.no_grad():
+                self.pose_actor.bias[2] = 1
+                if self.version == 4:
+                    self.pose_actor.bias[5] = -2
+
+    def forward(self, obs):
+        local = obs[..., TEAM_FEATURES:].unflatten(-1, (3, self.local_features))
+        team = obs[..., :TEAM_FEATURES].unsqueeze(-2).expand(*local.shape[:-1], -1)
+        features = torch.cat((team, local), -1)
+        if self.version >= 3:
+            positions = obs[..., 10:19].unflatten(-1, (3, 3))[..., 1:]
+            features = torch.cat((team, local[..., :POSE_FEATURES], positions, local[..., POSE_FEATURES:]), -1)
+            features = features.index_select(-1, self.input_indices)
+        h = self.local_hidden(features).tanh()
+        mean = self.pose_actor(h)
+        continuous = mean[..., :len(self.pose_log_std)]
+        policy = Independent(Normal(continuous, self.pose_log_std.clamp(-3, 1).exp()), 1)
+        if self.version == 4:
+            choices = Independent(Bernoulli(logits=mean[..., 4:]), 1)
+            policy = PoseActionDistribution(policy, choices)
+        return policy, self.local_value(h).squeeze(-1)
+
+    def targets(self, action, obs=None):
+        if not self.optimized:
+            bounded = action.tanh()
+            return torch.cat(((bounded[..., :2]+1)/2, math.pi*bounded[..., 2:]), -1)
+        # Learn local displacements, but send absolute global positions to the controller.
+        positions = obs[..., 10:19].unflatten(-1, (3, 3))[..., 1:]
+        target_xy = (positions + .25*action[..., :2].tanh()).clamp(0, 1)
+        if self.version >= 5:
+            return target_xy
+        headings = obs[..., 28:34].unflatten(-1, (3, 2))
+        fallback = torch.atan2(headings[..., 1], headings[..., 0])
+        angle = torch.atan2(action[..., 3], action[..., 2])
+        angle = torch.where(action[..., 2:4].square().sum(-1) > 1e-12, angle, fallback)
+        pose = torch.cat((target_xy, angle.unsqueeze(-1)), -1)
+        return torch.cat((pose, action[..., 4:]), -1) if self.version >= 4 else pose
+
+    def initialize(self, state):
+        if self.version >= 3:
+            old_version = int(state.get('observation_version', 1))
+            if old_version < 2:
+                previous = PosePolicy(version=2)
+                previous.initialize(state)
+                state = previous.state_dict()
+            state = dict(state)
+            old_weight = state['local_hidden.weight']
+            old_indices = state.get('input_indices', torch.arange(old_weight.shape[1]))
+            columns = {int(index):i for i,index in enumerate(old_indices)}
+            weight = torch.zeros_like(self.local_hidden.weight)
+            for new_col, index in enumerate(self.input_indices.tolist()):
+                if index in columns:
+                    weight[:, new_col] = old_weight[:, columns[index]]
+            state['local_hidden.weight'] = weight
+            old_outputs = state['pose_actor.weight'].shape[0]
+            if self.version >= 5 and old_outputs in (4, 6):
+                state['pose_actor.weight'] = state['pose_actor.weight'][:2]
+                state['pose_actor.bias'] = state['pose_actor.bias'][:2]
+                state['pose_log_std'] = state['pose_log_std'][:2]
+                old_outputs = 2
+            if old_outputs != self.pose_actor.out_features:
+                if old_outputs != 4 or self.pose_actor.out_features != 6:
+                    raise ValueError('Unsupported target action layout')
+                actor_weight = self.pose_actor.weight.detach().clone()
+                actor_bias = self.pose_actor.bias.detach().clone()
+                actor_weight[:4] = state['pose_actor.weight']
+                actor_bias[:4] = state['pose_actor.bias']
+                state['pose_actor.weight'] = actor_weight
+                state['pose_actor.bias'] = actor_bias
+            for key in ('observation_version', 'observation_profile', 'input_indices', 'control_hz', 'reactive_control'):
+                state[key] = getattr(self, key)
+            self.load_state_dict(state)
+            return
+        if self.optimized and int(state.get('observation_version', 1)) == 2:
+            self.load_state_dict({**state, 'control_hz': self.control_hz, 'reactive_control': self.reactive_control})
+            return
+        if self.optimized:
+            if 'pose_actor.weight' in state:
+                old_weight = state['local_hidden.weight']
+                if old_weight.shape[1] not in (76, 126):
+                    raise ValueError('Unsupported pose observation layout')
+                value_state = {k.removeprefix('local_value.'):v for k,v in state.items() if k.startswith('local_value.')}
+            else:
+                previous = TeamPolicy()
+                previous.load_policy_weights(state)
+                old_weight = previous.local_hidden.weight
+                value_state = previous.local_value.state_dict()
+            # Only migrate fields with the same meaning. The new coordinate,
+            # threat and motion fields start with zero weights.
+            weight = torch.zeros_like(self.local_hidden.weight)
+            weight[:, :TEAM_FEATURES] = old_weight[:, :TEAM_FEATURES]
+            weight[:, TEAM_FEATURES] = old_weight[:, TEAM_FEATURES]
+            weight[:, TEAM_FEATURES+1] = old_weight[:, TEAM_FEATURES+3]
+            weight[:, TEAM_FEATURES+2:TEAM_FEATURES+18] = old_weight[:, TEAM_FEATURES+26:TEAM_FEATURES+42]
+            with torch.no_grad():
+                self.local_hidden.weight.copy_(weight)
+                self.local_hidden.bias.copy_(state['local_hidden.bias'])
+            self.local_value.load_state_dict(value_state)
+            print('Migrated compatible encoder/value weights; new target output head initialized.', flush=True)
+            return
+        if 'pose_actor.weight' in state:
+            state = dict(state)
+            key = 'local_hidden.weight'
+            old_inputs = state[key].shape[1]
+            if old_inputs not in (76, self.local_hidden.in_features):
+                raise ValueError('Unsupported pose observation layout')
+            # Bullet features are appended to each sprite's original inputs.
+            state[key] = nn.functional.pad(state[key], (0, self.local_hidden.in_features-old_inputs))
+            state.setdefault('observation_version', self.observation_version)
+            state.setdefault('control_hz', self.control_hz)
+            state.setdefault('reactive_control', self.reactive_control)
+            self.load_state_dict(state)
+            return
+        if state['hidden.weight'].shape[1] not in (28, TEAM_FEATURES):
+            raise ValueError('Pose initialization requires a 28- or 34-feature team policy')
+        previous = TeamPolicy()
+        previous.load_policy_weights(state)
+        self.local_hidden.load_state_dict(previous.local_hidden.state_dict())
+        self.local_value.load_state_dict(previous.local_value.state_dict())
 
 
 def write_atomic(path, write):
@@ -149,14 +358,22 @@ def save(model, checkpoint):
 
 @torch.no_grad()
 def game_steps(model, games, seeds, device, mode, seconds):
+    if isinstance(model, PosePolicy) and int(model.control_hz) != games.control_hz:
+        raise ValueError('sampler control_hz must match the policy checkpoint')
+    if isinstance(model, PosePolicy) and bool(model.reactive_control) != games.reactive_control:
+        raise ValueError('sampler reactive_control must match the policy checkpoint')
     obs = games.request(seeds=seeds)["obs"]
-    for _ in range(seconds):
+    for _ in range(seconds * games.control_hz):
         x = torch.tensor(obs, device=device, dtype=torch.float32)
         policy, value = model(x)
-        action = policy.sample() if mode == "sample" else policy.logits.argmax(-1)
+        pose_control = isinstance(model, PosePolicy)
+        greedy = policy.mean if pose_control else policy.logits.argmax(-1)
+        action = policy.sample() if mode == "sample" else greedy
         if mode in ("original", "split", "group"):
             fixed = {"original": None, "split": 0, "group": 1}
             choices = [fixed[mode]] * len(seeds)
+        elif pose_control:
+            choices = [{'poses': poses} for poses in model.targets(action, x).tolist()]
         else:
             choices = action[:, 0].tolist() if model.legacy else action.tolist()
         step = games.request(actions=choices)
@@ -172,12 +389,24 @@ def rollout(model, games, seeds, device, mode, seconds=10):
     return tuple(map(torch.stack, zip(*batch)))
 
 
+def rolling_kill_rate(kills, control_hz, window_s):
+    if type(control_hz) is not int or control_hz < 1 or type(window_s) is not int or window_s < 1:
+        raise ValueError('control_hz and window_s must be positive integers')
+    window_steps = control_hz * window_s
+    recent = kills.cumsum(0)
+    if len(kills) > window_steps:
+        totals = recent.clone()
+        recent[window_steps:] -= totals[:-window_steps]
+    # The pre-episode part of the fixed window contains zero kills.
+    return recent / window_s
+
+
 def hunter_rewards(kills, deaths, penalty, teammate_weight, multi_down_seconds, multi_down_penalty,
-                   combos=0, combo_bonus=0.0, lost_upgrades=0, death_level_weight=0.0):
+                   combos=0, combo_bonus=0.0, lost_upgrades=0, death_level_weight=0.0, kill_rate_bonus=0):
     weighted_deaths = deaths + death_level_weight * lost_upgrades
     team_cost = weighted_deaths.sum(-1, keepdim=True)
     individual_cost = weighted_deaths + teammate_weight * (team_cost - weighted_deaths)
-    shared_reward = kills + combos * combo_bonus - multi_down_penalty * multi_down_seconds
+    shared_reward = kills + combos * combo_bonus + kill_rate_bonus - multi_down_penalty * multi_down_seconds
     return shared_reward - penalty * torch.cat((team_cost, individual_cost), -1)
 
 
@@ -198,9 +427,11 @@ def show_training_progress(update, total, metrics="", saved=False):
 
 
 def train(model, games, cfg, device, checkpoint):
+    # Keep rollout randomness aligned when comparing input profiles.
+    torch.manual_seed(cfg['seed'])
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg["learning_rate"])
     seconds = cfg["train_seconds"]
-    print(f"Training rollout: {cfg['envs']} games x {seconds} game seconds per update", flush=True)
+    print(f"Training rollout: {cfg['envs']} games x {seconds} game seconds x {games.control_hz} decisions/s per update", flush=True)
     show_training_progress(0, cfg["updates"])
     for update in range(1, cfg["updates"]+1):
         # Sample independently on paired game seeds to reduce variation from
@@ -210,16 +441,22 @@ def train(model, games, cfg, device, checkpoint):
         seeds = [start+i//2 for i in range(cfg["envs"])]
         x, acts, logp, values, counts = rollout(model, games, seeds, device, "sample", seconds)
         kills, deaths = counts[..., :1], counts[..., 1:4]
+        kill_rate = rolling_kill_rate(kills, games.control_hz, cfg.get('kill_rate_window_s', 5))
+        kill_rate_bonus = cfg.get('kill_rate_reward_weight', 1.0) * kill_rate / games.control_hz
         penalty = cfg.get("death_penalty", 1.0)
         rewards = hunter_rewards(kills, deaths, penalty, cfg.get("teammate_death_weight", 0.0),
                                  counts[..., 4:5], cfg.get("multi_down_penalty_per_s", 0.0),
                                  counts[..., 5:6], cfg.get("formation_combo_bonus", 0.0),
-                                 counts[..., 6:9], cfg.get("death_level_weight", 0.0))
+                                 counts[..., 6:9], cfg.get("death_level_weight", 0.0),
+                                 kill_rate_bonus=kill_rate_bonus)
+        if isinstance(model, PosePolicy):
+            rewards = rewards[..., 1:]
         next_value = torch.zeros_like(values[-1])
         gae = torch.zeros_like(next_value)
         advantages = torch.empty_like(values)
+        trace_decay = .85 ** (1 / games.control_hz)
         for t in reversed(range(len(rewards))):
-            gae = rewards[t]/10 + next_value-values[t] + .85*gae
+            gae = rewards[t]/10 + next_value-values[t] + trace_decay*gae
             advantages[t] = gae
             next_value = values[t]
         returns = (advantages+values).flatten(0,1)
@@ -230,13 +467,18 @@ def train(model, games, cfg, device, checkpoint):
         centered[:, 1:paired:2] -= advantages[:, :paired:2]
         adv = centered.flatten(0,1)/centered.std(unbiased=False).clamp_min(1e-4)
         clip = cfg["clip_ratio"]
-        local_active = x[..., TEAM_FEATURES::HUNTER_FEATURES].flatten(0,1)
-        mask = torch.cat((torch.ones_like(local_active[:, :1]), local_active), -1)
+        stride = model.local_features if isinstance(model, PosePolicy) else HUNTER_FEATURES
+        local_active = x[..., TEAM_FEATURES::stride].flatten(0,1)
+        mask = local_active
+        if not isinstance(model, PosePolicy):
+            mask = torch.cat((torch.ones_like(local_active[:, :1]), local_active), -1)
         for _ in range(cfg["epochs"]):
             policy, estimate = model(x.flatten(0, 1))
+            # Optimize probabilities of sampled latent actions. Their mapping
+            # to controller targets is deterministic for both policies.
             ratio = (policy.log_prob(acts.flatten(0,1))-logp.flatten(0,1)).exp()
             gain = torch.minimum(ratio*adv, ratio.clamp(1-clip,1+clip)*adv)
-            loss = ((-gain - .01*policy.entropy())*mask).sum()/mask.sum() + .5*(returns-estimate).square().mean()
+            loss = ((-gain - .01*policy.entropy())*mask).sum()/mask.sum().clamp_min(1) + .5*(returns-estimate).square().mean()
             optimizer.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), .5)
@@ -248,8 +490,11 @@ def train(model, games, cfg, device, checkpoint):
             deaths.sum((0, 2)).mean(), kills.sum(0).mean(), counts[..., 5].sum(0).mean()
         )) * (10 / seconds)
         mean_deaths, mean_kills, mean_combos = rates.tolist()
+        mean_reward = rewards.sum(0).mean().item()*10/seconds
+        mean_rate_bonus = kill_rate_bonus.sum(0).mean().item()*10/seconds
         metrics = (f"deaths/10s={mean_deaths:.3f} kills/10s={mean_kills:.2f} "
-                   f"combos/10s={mean_combos:.2f}")
+                   f"combos/10s={mean_combos:.2f} reward/10s={mean_reward:+.2f} "
+                   f"kill_rate_bonus/10s={mean_rate_bonus:+.2f}")
         show_training_progress(update, cfg["updates"], metrics, saved)
 
 
@@ -272,24 +517,34 @@ def evaluate(model, games, cfg, device, mode_filter="all"):
     seconds = cfg.get("eval_seconds", 10)
     interval = cfg.get("eval_report_every", 30)
     torch.manual_seed(cfg["seed"]+1)
-    modes = ("original", "split", "group", "greedy", "sample") if mode_filter == "all" else (mode_filter,)
+    pose_control = isinstance(model, PosePolicy)
+    stride = model.local_features if pose_control else HUNTER_FEATURES
+    defaults = ("greedy", "sample") if pose_control else ("original", "split", "group", "greedy", "sample")
+    modes = defaults if mode_filter == "all" else (mode_filter,)
     for mode in modes:
-        policy_mode = mode in ("greedy", "sample")
+        policy_mode = mode in ("greedy", "sample") and not pose_control
         show_support = policy_mode and model.local_actor.out_features == 6
         total = torch.zeros(9, dtype=torch.float64, device=device)
         window = torch.zeros_like(total)
         window_start = 0
         steps = game_steps(model, games, seeds, device, mode, seconds)
-        for elapsed, (obs, acts, _, _, counts, next_obs) in enumerate(steps, 1):
-            online = obs[..., TEAM_FEATURES::HUNTER_FEATURES].bool()
+        for step_index, (obs, acts, _, _, counts, next_obs) in enumerate(steps, 1):
+            online = obs[..., TEAM_FEATURES::stride].bool()
             eligible = online & (online.sum(-1, keepdim=True) >= 2)
             # Each death removes one online player, each respawn adds one.
-            end_online = sum(sum(row[TEAM_FEATURES::HUNTER_FEATURES]) for row in next_obs)
+            end_online = sum(sum(row[TEAM_FEATURES::stride]) for row in next_obs)
             deaths = counts[:, 1:4].sum()
+            groups = acts.new_zeros(())
+            assists = acts.new_zeros(())
+            if not pose_control:
+                groups = acts[:, 0].sum()
+                assists = ((acts[:, 1:] >= 3) & eligible).sum()
             window += torch.stack((counts[:, 0].sum(), deaths, counts[:, 5].sum(),
                                    counts[:, 6:9].sum(), counts[:, 4].sum(),
-                                   deaths + end_online - online.sum(), acts[:, 0].sum(),
-                                   ((acts[:, 1:] >= 3) & eligible).sum(), eligible.sum()))
+                                   deaths + end_online - online.sum(), groups, assists, eligible.sum()))
+            if step_index % games.control_hz:
+                continue
+            elapsed = step_index // games.control_hz
             if elapsed % interval == 0 or elapsed == seconds:
                 total += window
                 if seconds > interval:
@@ -306,10 +561,13 @@ def preview_server(port, weights, bug_count):
     pages = {
         "/": ("text/html; charset=utf-8", folder / "web" / "index.html"),
         "/formation_view.js": ("text/javascript; charset=utf-8", folder / "web" / "formation_view.js"),
+        "/formation_effects.js": ("text/javascript; charset=utf-8", folder / "web" / "formation_effects.js"),
         "/workbench.css": ("text/css; charset=utf-8", source / "workbench.css"),
         "/workbench_bug.js": ("text/javascript; charset=utf-8", source / "workbench_bug.js"),
     }
     assets = {route: (mime, path.read_bytes()) for route, (mime, path) in pages.items()}
+    assets['/workbench_bug.js'] = ('text/javascript; charset=utf-8',
+        subprocess.check_output(['node', str(folder / 'game_source.cjs')]))
 
     assets["/arena-config.js"] = ("text/javascript", f"const bugCount = {bug_count};".encode())
 
@@ -369,21 +627,47 @@ def main(argv=None):
     p.add_argument("--checkpoint", type=Path, default=FOLDER / "latest_checkpoints.pt")
     p.add_argument("--init-checkpoint", type=Path, help="initialize a new training run with compatible policy weights")
     p.add_argument("--no-preview", action="store_true", help="train without a live arena")
+    p.add_argument('--observation-profile', choices=OBSERVATION_PROFILES,
+                   help='inputs per drone: full 160, reduced 152, compact 97, bugs6 140, shots5 117, history2 144')
+    p.add_argument('--control-hz', type=int, choices=CONTROL_RATES, help='training policy decisions per game second')
+    p.add_argument('--reactive-control', action=argparse.BooleanOptionalAction, default=None,
+                   help='use per-frame legacy evasion beneath policy targets during training')
     p.add_argument("--eval-mode", choices=("all","original","split","group","greedy","sample"), default="all")
     count_options = ("updates", "envs", "train_seconds", "bug_count", "workers", "save_interval", "seed",
-                     "eval_rounds", "eval_seconds", "eval_report_every")
+                     "eval_rounds", "eval_seconds", "eval_report_every", "kill_rate_window_s")
     for name in count_options:
         p.add_argument("--"+name.replace("_","-"), type=int)
     p.add_argument("--teammate-death-weight", type=float)
+    p.add_argument('--kill-rate-reward-weight', type=float, help='weight of time-integrated rolling team kills/second')
     args = p.parse_args(argv)
     if args.init_checkpoint and (args.eval or args.simulate):
         p.error("--init-checkpoint applies only to training")
+    if args.observation_profile and (args.eval or args.simulate):
+        p.error('--observation-profile applies only to training; evaluation uses checkpoint metadata')
+    if args.control_hz is not None and (args.eval or args.simulate):
+        p.error('--control-hz applies only to training; evaluation uses checkpoint metadata')
+    if args.reactive_control is not None and (args.eval or args.simulate):
+        p.error('--reactive-control applies only to training; evaluation uses checkpoint metadata')
     cfg = json.loads(args.config.read_text())
+    profile = args.observation_profile or cfg.get('observation_profile', 'reduced')
+    control_hz = args.control_hz if args.control_hz is not None else cfg.get('control_hz', 1)
+    if type(control_hz) is not int or control_hz not in CONTROL_RATES:
+        p.error('control_hz must be a positive integer divisor of 60')
+    cfg['control_hz'] = control_hz
+    reactive = args.reactive_control if args.reactive_control is not None else cfg.get('reactive_control', True)
+    if type(reactive) is not bool:
+        p.error('reactive_control must be a boolean')
+    if profile not in OBSERVATION_PROFILES:
+        p.error('unknown observation_profile in config')
     for name in count_options:
         if getattr(args, name) is not None:
             cfg[name] = getattr(args, name)
     if args.teammate_death_weight is not None:
         cfg["teammate_death_weight"] = args.teammate_death_weight
+    if args.kill_rate_reward_weight is not None:
+        cfg['kill_rate_reward_weight'] = args.kill_rate_reward_weight
+    cfg.setdefault('kill_rate_window_s', 5)
+    cfg.setdefault('kill_rate_reward_weight', 1.0)
     cfg.setdefault("workers", 1)
     cfg.setdefault("train_seconds", 10)
     cfg.setdefault("eval_seconds", 10)
@@ -397,9 +681,12 @@ def main(argv=None):
         watch(args.port, args.checkpoint.with_suffix(".json"), bug_count)
         return
     if any(type(cfg[k]) is not int or cfg[k] < 1 for k in
-           ("workers","envs","epochs","updates","train_seconds","save_interval","eval_rounds","eval_seconds","eval_report_every")):
+           ("workers","envs","epochs","updates","train_seconds","save_interval","eval_rounds","eval_seconds","eval_report_every","kill_rate_window_s")):
         p.error("counts must be positive integers")
     penalty = cfg.get("death_penalty", 1.0)
+    rate_weight = cfg['kill_rate_reward_weight']
+    if type(rate_weight) not in (int, float) or not math.isfinite(rate_weight) or rate_weight < 0:
+        p.error('kill_rate_reward_weight must be finite and nonnegative')
     level_weight = cfg.get("death_level_weight", 0.0)
     if type(level_weight) not in (int, float) or not math.isfinite(level_weight) or level_weight < 0:
         p.error("death_level_weight must be finite and nonnegative")
@@ -420,17 +707,29 @@ def main(argv=None):
     torch.set_num_threads(1)
     if args.eval:
         state = torch.load(args.checkpoint, map_location=args.device, weights_only=True)
-        model = TeamPolicy(state["hidden.weight"].shape[1]).to(args.device)
-        model.legacy = "local_actor.weight" not in state
-        model.load_policy_weights(state)
+        if 'pose_actor.weight' in state:
+            version = int(state.get('observation_version', 1))
+            saved_profile = OBSERVATION_PROFILES[int(state.get('observation_profile', 1))]
+            saved_hz = int(state.get('control_hz', 1))
+            model = PosePolicy(optimized=version >= 2, profile=saved_profile, version=version,
+                               control_hz=saved_hz, reactive_control=bool(state.get('reactive_control', 0))).to(args.device)
+            model.initialize(state)
+        else:
+            model = TeamPolicy(state["hidden.weight"].shape[1]).to(args.device)
+            model.legacy = "local_actor.weight" not in state
+            model.load_policy_weights(state)
     else:
-        model = TeamPolicy().to(args.device)
+        model = PosePolicy(profile=profile, control_hz=control_hz, reactive_control=reactive).to(args.device)
         if args.init_checkpoint:
             state = torch.load(args.init_checkpoint, map_location=args.device, weights_only=True)
-            if state["hidden.weight"].shape != model.hidden.weight.shape:
-                p.error("--init-checkpoint requires the current 28-feature team policy")
-            model.load_policy_weights(state)
+            model.initialize(state)
+    if isinstance(model, PosePolicy) and args.eval_mode not in ('all', 'greedy', 'sample'):
+        p.error('Pose evaluation supports all, greedy or sample')
     print(torch.cuda.get_device_name() if args.device == "cuda" else "CPU", flush=True)
+    if isinstance(model, PosePolicy):
+        low_level = 'reactive' if bool(model.reactive_control) else 'target'
+        print(f'Observation version={model.version} inputs/drone={model.local_hidden.in_features} '
+              f'control_hz={int(model.control_hz)} low_level={low_level}', flush=True)
     preview = None
     if not (args.eval or args.no_preview):
         preview = preview_server(args.port, args.checkpoint.with_suffix(".json"), bug_count)
@@ -438,7 +737,12 @@ def main(argv=None):
         thread.start()
     try:
         print(f"CPU sampler: up to {cfg['workers']} workers", flush=True)
-        with Games(cfg["workers"], bug_count) as games:
+        optimized = isinstance(model, PosePolicy) and model.optimized
+        abilities = isinstance(model, PosePolicy) and model.version >= 4
+        hz = int(model.control_hz) if isinstance(model, PosePolicy) else 1
+        reactive = isinstance(model, PosePolicy) and bool(model.reactive_control)
+        with Games(cfg["workers"], bug_count, optimized=optimized, abilities=abilities,
+                   control_hz=hz, reactive_control=reactive) as games:
             if not args.eval:
                 train(model, games, cfg, args.device, args.checkpoint)
             evaluate(model.eval(), games, cfg, args.device, args.eval_mode)

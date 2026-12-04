@@ -1,16 +1,20 @@
 // Headless adapter for the original game's animation loop; gameplay stays in workbench_bug.js.
-const fs = require('node:fs');
-const path = require('node:path');
 const readline = require('node:readline');
-const source = fs.readFileSync(path.join(__dirname, '../umi_physical_validation/scripts/tools/workbench_bug.js'), 'utf8');
+const source = require('./game_source.cjs')();
 const runGame = new Function('window','document','performance','Math','requestAnimationFrame',
   'cancelAnimationFrame','matchMedia','innerWidth','innerHeight','devicePixelRatio',source);
 const bugCount = Number(process.argv[2] ?? 19);
+const observationVersion = process.argv[3] === 'abilities' ? 3 : process.argv[3] === 'optimized' ? 2 : 1;
+const controlHz = Number(process.argv[4] ?? 1);
+const reactiveControl = process.argv[5] === 'reactive';
+if (!Number.isInteger(controlHz) || controlHz < 1 || 60 % controlHz !== 0) {
+  throw new Error('controlHz must be a positive integer divisor of 60');
+}
 const noop = ()=>{};
 function game(seed) {
   let time=0, frames=0, score=0, combos=0, callback, action=null;
   const lostUpgrades=[0,0,0];
-  const formation={headless:true, choose:()=>action,
+  const formation={headless:true, observationVersion, controlHz, reactiveControl, choose:()=>action,
     onHunterDown(index, progress) { lostUpgrades[index] += progress; }};
   const math=Object.create(Math);
   math.random=()=>((seed=(Math.imul(1664525,seed)+1013904223)>>>0)/4294967296);
@@ -45,7 +49,7 @@ function game(seed) {
       lostUpgrades.fill(0);
       const before=score, previous=deaths.slice(), previousCombos=combos;
       let offlineFrames=0;
-      for(let i=0;i<60;i++){
+      for(let i=0;i<60/controlHz;i++){
         if (fleet.filter(d=>d.classList.contains('is-down')).length>=2) offlineFrames++;
         time=++frames*1000/60;
         callback(time);
