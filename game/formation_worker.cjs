@@ -4,7 +4,7 @@ const source = require('./game_source.cjs')();
 const runGame = new Function('window','document','performance','Math','requestAnimationFrame',
   'cancelAnimationFrame','matchMedia','innerWidth','innerHeight','devicePixelRatio',source);
 const bugCount = Number(process.argv[2] ?? 19);
-const observationVersion = process.argv[3] === 'abilities' ? 3 : process.argv[3] === 'optimized' ? 2 : 1;
+const observationVersion = process.argv[3] === 'formation' ? 4 : process.argv[3] === 'abilities' ? 3 : process.argv[3] === 'optimized' ? 2 : 1;
 const controlHz = Number(process.argv[4] ?? 1);
 const reactiveControl = process.argv[5] === 'reactive';
 if (!Number.isInteger(controlHz) || controlHz < 1 || 60 % controlHz !== 0) {

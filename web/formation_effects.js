@@ -1,7 +1,8 @@
 // One lightweight drawing layer, updated by the game's existing animation loop.
 (() => {
-  const canvas = document.getElementById('wb-formation-links');
-  const ctx = canvas?.getContext('2d');
+  const shared=window.wbSceneRenderer;
+  const canvas = shared?.canvas ?? document.getElementById('wb-formation-links');
+  const ctx = shared?.context ?? canvas?.getContext('2d');
   if (!ctx) return;
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   const links = [
@@ -13,14 +14,15 @@
 
   window.renderFormationLinks = (drones,now,dt) => {
     const ratio = Math.min(devicePixelRatio || 1,1.5);
-    if (width !== innerWidth || height !== innerHeight || scale !== ratio) {
+    if (shared) { width=innerWidth; height=innerHeight; }
+    else if (width !== innerWidth || height !== innerHeight || scale !== ratio) {
       width=innerWidth; height=innerHeight; scale=ratio;
       canvas.width=Math.ceil(width*scale); canvas.height=Math.ceil(height*scale);
       canvas.style.width=width+'px'; canvas.style.height=height+'px';
       ctx.setTransform(scale,0,0,scale,0,0);
       dirty=null;
     }
-    if (dirty) ctx.clearRect(dirty.x,dirty.y,dirty.width,dirty.height);
+    if (!shared && dirty) ctx.clearRect(dirty.x,dirty.y,dirty.width,dirty.height);
     dirty=null;
     const reach = Math.min(260,Math.max(140,Math.min(width,height)*.6));
     const blend = 1-Math.exp(-Math.min(Math.max(dt || 0,0),.05)*9);

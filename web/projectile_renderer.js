@@ -1,19 +1,20 @@
 // Batch every projectile into two canvas paths instead of updating DOM nodes.
 (() => {
-  const canvas=document.getElementById('wb-projectiles');
-  const ctx=canvas?.getContext('2d');
+  const shared=window.wbSceneRenderer;
+  const canvas=shared?.canvas ?? document.getElementById('wb-projectiles');
+  const ctx=shared?.context ?? canvas?.getContext('2d');
   if (!ctx) return;
   let width=0,height=0,scale=0,dirty=false;
   window.renderProjectiles = shots => {
     const ratio=Math.min(devicePixelRatio || 1,1.5);
-    if (width !== innerWidth || height !== innerHeight || scale !== ratio) {
+    if (!shared && (width !== innerWidth || height !== innerHeight || scale !== ratio)) {
       width=innerWidth; height=innerHeight; scale=ratio;
       canvas.width=Math.ceil(width*scale); canvas.height=Math.ceil(height*scale);
       canvas.style.width=width+'px'; canvas.style.height=height+'px';
       ctx.setTransform(scale,0,0,scale,0,0);
       dirty=false;
     }
-    if (dirty) ctx.clearRect(0,0,width,height);
+    if (!shared && dirty) ctx.clearRect(0,0,width,height);
     dirty=shots.length > 0;
     if (!dirty) return;
     ctx.beginPath();

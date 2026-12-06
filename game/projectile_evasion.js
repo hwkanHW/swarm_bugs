@@ -9,7 +9,8 @@ function projectilePathRisk(drone, goal, speed, incoming) {
   const end = {x:drone.x+vx*movingTime,y:drone.y+vy*movingTime};
   let clearance = Infinity, threatTime = Infinity;
   for (const shot of incoming) {
-    const projectileSpeed = shotSpeed(shot);
+    const projectileVX = shot.vx ?? shot.ux*shotSpeed(shot);
+    const projectileVY = shot.vy ?? shot.uy*shotSpeed(shot);
     for (let segment=0;segment<2;segment++) {
       const start = segment === 0 ? 0 : movingTime;
       const duration = segment === 0 ? movingTime : horizon-movingTime;
@@ -17,9 +18,9 @@ function projectilePathRisk(drone, goal, speed, incoming) {
       if (duration <= 0) continue;
       const ownX = start === 0 ? drone.x : end.x;
       const ownY = start === 0 ? drone.y : end.y;
-      const rx = shot.x+shot.ux*projectileSpeed*start-ownX;
-      const ry = shot.y+shot.uy*projectileSpeed*start-ownY;
-      const rvx = shot.ux*projectileSpeed-ownVX, rvy = shot.uy*projectileSpeed-ownVY;
+      const rx = shot.x+projectileVX*start-ownX;
+      const ry = shot.y+projectileVY*start-ownY;
+      const rvx = projectileVX-ownVX, rvy = projectileVY-ownVY;
       const speed2 = rvx*rvx+rvy*rvy;
       const t = speed2 > 1e-8 ? Math.max(0,Math.min(duration,-(rx*rvx+ry*rvy)/speed2)) : 0;
       const gap = Math.hypot(rx+rvx*t,ry+rvy*t);
@@ -31,16 +32,9 @@ function projectilePathRisk(drone, goal, speed, incoming) {
   const midpoint = {x:(drone.x+end.x)/2,y:(drone.y+end.y)/2};
   // Only the second-nearest live bug matters; avoid sorting for every candidate.
   let crowdClearance = Infinity;
-  for (const point of [midpoint,end]) {
-    let nearest = Infinity, second = Infinity;
-    for (const bug of bugs) {
-      if (!bug.active) continue;
-      const gap = Math.hypot(bug.x-point.x,bug.y-point.y);
-      if (gap < nearest) { second=nearest; nearest=gap; }
-      else if (gap < second) second=gap;
-    }
-    crowdClearance = Math.min(crowdClearance,second);
-  }
+  const liveBugs=controllerBugs();
+  crowdClearance = Math.min(secondNearestDistance(midpoint.x,midpoint.y,liveBugs),
+    secondNearestDistance(end.x,end.y,liveBugs));
   const anchor = drone.targetPose
     ? screenPoint(drone.targetPose[0]*innerWidth,drone.targetPose[1]*innerHeight) : end;
   const score = Math.min(clearance,60)-Math.max(0,80-crowdClearance)
@@ -49,7 +43,7 @@ function projectilePathRisk(drone, goal, speed, incoming) {
 }
 
 function planProjectileDodge(drone,now,speed) {
-  const incoming = shots.filter(shot => shot.blue);
+  const incoming = controllerIncoming();
   const holding = now < (drone.projectileHoldUntil || 0);
   if (!incoming.length && !holding) return;
   if (holding && drone.retreat && !drone.dashing && drone.targetPose) {
@@ -70,8 +64,8 @@ function planProjectileDodge(drone,now,speed) {
   // Stopping can avoid crossing a shot. Sixteen headings cover wall and crossfire cases.
   const candidates = [{x:drone.x,y:drone.y}];
   for (let i=0;i<16;i++) {
-    const angle = i*Math.PI/8;
-    candidates.push(screenPoint(drone.x+52*Math.cos(angle),drone.y+52*Math.sin(angle)));
+    const direction = dodgeDirections[i];
+    candidates.push(screenPoint(drone.x+52*direction[0],drone.y+52*direction[1]));
   }
   for (const point of candidates) {
     const risk = projectilePathRisk(drone,point,speed,incoming);
@@ -87,19 +81,23 @@ function planProjectileDodge(drone,now,speed) {
 
 function blinkByRules(drone,now,speed,previous) {
   if (!drone.active || now < drone.dashReadyAt) return false;
-  const incoming = shots.filter(shot => shot.blue);
+  const incoming = controllerIncoming();
   const goal = drone.retreat || (drone.targetPose
     ? screenPoint(drone.targetPose[0]*innerWidth,drone.targetPose[1]*innerHeight)
     : {x:drone.x,y:drone.y});
   const gap = Math.hypot(goal.x-drone.x,goal.y-drone.y);
   const plannedSpeed = drone.dashing ? 3*speed : drone.retreat ? speed : Math.min(speed,4*gap);
   const current = projectilePathRisk(drone,goal,plannedSpeed,incoming);
-  const closeCrowd = bugs.filter(b => b.active && Math.hypot(b.x-drone.x,b.y-drone.y)<40).length >= 2;
+  let closeCount=0;
+  for (const bug of controllerBugs()) {
+    if (Math.hypot(bug.x-drone.x,bug.y-drone.y)<40 && ++closeCount >= 2) break;
+  }
+  const closeCrowd = closeCount >= 2;
   if (current.threatTime > .18 && !closeCrowd) return false;
   let best = current, bestGoal = null;
   for (let i=0;i<16;i++) {
-    const angle = i*Math.PI/8;
-    const point = screenPoint(drone.x+80*Math.cos(angle),drone.y+80*Math.sin(angle));
+    const direction = dodgeDirections[i];
+    const point = screenPoint(drone.x+80*direction[0],drone.y+80*direction[1]);
     const at = {...drone,x:point.x,y:point.y};
     const risk = projectilePathRisk(at,point,0,incoming);
     if (risk.clearance >= 18 && risk.crowdClearance >= 14 && risk.score > best.score+1) {

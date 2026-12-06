@@ -21,11 +21,20 @@ FOLDER = ROOT / "checkpoints" / "hunters"
 TEAM_FEATURES = 34
 HUNTER_FEATURES = 92
 POSE_FEATURES = 121
-OBSERVATION_PROFILES = ('full', 'reduced', 'compact', 'bugs6', 'shots5', 'history2')
+FORMATION_FEATURES = 99
+OBSERVATION_PROFILES = ('full', 'reduced', 'compact', 'bugs6', 'shots5', 'history2', 'formation')
 CONTROL_RATES = tuple(hz for hz in range(1, 61) if 60 % hz == 0)
 
 
 def pose_input_indices(profile, abilities=False):
+    if profile == 'formation':
+        # Semantic IDs allow safe migration without confusing new grid fields
+        # with the old local enemy/projectile slots. Positions and arena match.
+        states = [field for i in range(3) for field in
+                  (10+3*i, 11+3*i, 12+3*i, 1000+2*i, 1001+2*i, 1010+i)]
+        return (states + list(range(1020, 1023)) + [8, 9] +
+                [field for i in range(3) for field in (1030+i, 1040+i)] +
+                list(range(1100, 1164)) + list(range(1200, 1206)))
     # Canonical fields are [team 34, local 121, own x/y, optional ability state 3].
     extra = [157, 158, 159] if abilities else []
     if profile == 'full':
@@ -42,14 +51,15 @@ def pose_input_indices(profile, abilities=False):
 
 
 class Games:
-    def __init__(self, workers=1, bug_count=19, optimized=False, abilities=False, control_hz=1, reactive_control=False):
+    def __init__(self, workers=1, bug_count=19, optimized=False, abilities=False, control_hz=1, reactive_control=False,
+                 formation=False):
         if type(control_hz) is not int or control_hz not in CONTROL_RATES:
             raise ValueError('control_hz must be a positive integer divisor of 60')
         self.bug_count = bug_count
         self.limit = workers
         self.workers = []
         self.batch_size = 0
-        self.observation_mode = 'abilities' if abilities else 'optimized' if optimized else 'legacy'
+        self.observation_mode = 'formation' if formation else 'abilities' if abilities else 'optimized' if optimized else 'legacy'
         self.control_hz = control_hz
         self.reactive_control = reactive_control
 
@@ -78,7 +88,7 @@ class Games:
             raise ValueError("empty game batch")
         while len(self.workers) < count:
             self.workers.append(subprocess.Popen(
-                ["node", str(ROOT / "formation_worker.cjs"), str(self.bug_count), self.observation_mode,
+                ["node", str(ROOT / "game" / "formation_worker.cjs"), str(self.bug_count), self.observation_mode,
                  str(self.control_hz), 'reactive' if self.reactive_control else 'target'],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
         key, items = ("seeds", seeds) if seeds is not None else ("actions", actions)
@@ -188,10 +198,16 @@ class PoseActionDistribution:
 class PosePolicy(nn.Module):
     legacy = False
 
-    def __init__(self, optimized=True, profile='reduced', version=None, control_hz=None, reactive_control=None):
+    def __init__(self, optimized=True, profile=None, version=None, control_hz=None, reactive_control=None):
         super().__init__()
+        if profile is None:
+            profile = 'formation' if optimized and (version is None or version >= 6) else 'reduced'
         self.optimized = optimized
-        self.version = version if version is not None else 5 if optimized else 1
+        self.version = version if version is not None else 6 if optimized and profile == 'formation' else 5 if optimized else 1
+        if self.version >= 6 and profile != 'formation':
+            raise ValueError('Observation version 6 requires the formation profile')
+        if self.version < 6 and self.version >= 3 and profile == 'formation':
+            raise ValueError('The formation profile requires observation version 6')
         hz = control_hz if control_hz is not None else 1
         if type(hz) is not int or hz not in CONTROL_RATES:
             raise ValueError('control_hz must be a positive integer divisor of 60')
@@ -201,6 +217,8 @@ class PosePolicy(nn.Module):
         self.local_features = POSE_FEATURES if optimized else HUNTER_FEATURES
         if self.version >= 4:
             self.local_features += 3
+        if self.version >= 6:
+            self.local_features = FORMATION_FEATURES
         self.register_buffer('observation_version', torch.tensor(self.version))
         inputs = TEAM_FEATURES + self.local_features
         if self.version >= 3:
@@ -225,7 +243,9 @@ class PosePolicy(nn.Module):
         local = obs[..., TEAM_FEATURES:].unflatten(-1, (3, self.local_features))
         team = obs[..., :TEAM_FEATURES].unsqueeze(-2).expand(*local.shape[:-1], -1)
         features = torch.cat((team, local), -1)
-        if self.version >= 3:
+        if self.version >= 6:
+            features = local
+        elif self.version >= 3:
             positions = obs[..., 10:19].unflatten(-1, (3, 3))[..., 1:]
             features = torch.cat((team, local[..., :POSE_FEATURES], positions, local[..., POSE_FEATURES:]), -1)
             features = features.index_select(-1, self.input_indices)
@@ -270,6 +290,10 @@ class PosePolicy(nn.Module):
                 if index in columns:
                     weight[:, new_col] = old_weight[:, columns[index]]
             state['local_hidden.weight'] = weight
+            if self.version >= 6 and old_version < 6:
+                shared = sum(index in columns for index in self.input_indices.tolist())
+                print(f'Migrated {shared}/{len(self.input_indices)} compatible input columns; '
+                      'new formation fields start with zero weights.', flush=True)
             old_outputs = state['pose_actor.weight'].shape[0]
             if self.version >= 5 and old_outputs in (4, 6):
                 state['pose_actor.weight'] = state['pose_actor.weight'][:2]
@@ -362,6 +386,8 @@ def game_steps(model, games, seeds, device, mode, seconds):
         raise ValueError('sampler control_hz must match the policy checkpoint')
     if isinstance(model, PosePolicy) and bool(model.reactive_control) != games.reactive_control:
         raise ValueError('sampler reactive_control must match the policy checkpoint')
+    if isinstance(model, PosePolicy) and (model.version >= 6) != (games.observation_mode == 'formation'):
+        raise ValueError('sampler observation mode must match the policy checkpoint')
     obs = games.request(seeds=seeds)["obs"]
     for _ in range(seconds * games.control_hz):
         x = torch.tensor(obs, device=device, dtype=torch.float32)
@@ -401,12 +427,25 @@ def rolling_kill_rate(kills, control_hz, window_s):
     return recent / window_s
 
 
+def kill_rate_shortfall_penalty(kill_rate, control_hz, window_s, target_per_s, weight):
+    if type(control_hz) is not int or control_hz < 1 or type(window_s) is not int or window_s < 1:
+        raise ValueError('control_hz and window_s must be positive integers')
+    if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
+           for value in (target_per_s, weight)):
+        raise ValueError('kill-rate target and penalty weight must be finite and nonnegative')
+    penalty = (target_per_s-kill_rate).clamp_min(0)*weight/control_hz
+    # Do not charge for the initial window, before an action has a full history.
+    penalty[:window_s*control_hz] = 0
+    return penalty
+
+
 def hunter_rewards(kills, deaths, penalty, teammate_weight, multi_down_seconds, multi_down_penalty,
-                   combos=0, combo_bonus=0.0, lost_upgrades=0, death_level_weight=0.0, kill_rate_bonus=0):
+                   combos=0, combo_bonus=0.0, lost_upgrades=0, death_level_weight=0.0,
+                   kill_rate_bonus=0, kill_rate_penalty=0):
     weighted_deaths = deaths + death_level_weight * lost_upgrades
     team_cost = weighted_deaths.sum(-1, keepdim=True)
     individual_cost = weighted_deaths + teammate_weight * (team_cost - weighted_deaths)
-    shared_reward = kills + combos * combo_bonus + kill_rate_bonus - multi_down_penalty * multi_down_seconds
+    shared_reward = kills + combos * combo_bonus + kill_rate_bonus - kill_rate_penalty - multi_down_penalty * multi_down_seconds
     return shared_reward - penalty * torch.cat((team_cost, individual_cost), -1)
 
 
@@ -443,12 +482,15 @@ def train(model, games, cfg, device, checkpoint):
         kills, deaths = counts[..., :1], counts[..., 1:4]
         kill_rate = rolling_kill_rate(kills, games.control_hz, cfg.get('kill_rate_window_s', 5))
         kill_rate_bonus = cfg.get('kill_rate_reward_weight', 1.0) * kill_rate / games.control_hz
+        kill_rate_penalty = kill_rate_shortfall_penalty(kill_rate, games.control_hz,
+            cfg.get('kill_rate_window_s', 5), cfg.get('kill_rate_target_per_s', 1.0),
+            cfg.get('kill_rate_shortfall_penalty_weight', 1.0))
         penalty = cfg.get("death_penalty", 1.0)
         rewards = hunter_rewards(kills, deaths, penalty, cfg.get("teammate_death_weight", 0.0),
                                  counts[..., 4:5], cfg.get("multi_down_penalty_per_s", 0.0),
                                  counts[..., 5:6], cfg.get("formation_combo_bonus", 0.0),
                                  counts[..., 6:9], cfg.get("death_level_weight", 0.0),
-                                 kill_rate_bonus=kill_rate_bonus)
+                                 kill_rate_bonus=kill_rate_bonus, kill_rate_penalty=kill_rate_penalty)
         if isinstance(model, PosePolicy):
             rewards = rewards[..., 1:]
         next_value = torch.zeros_like(values[-1])
@@ -468,7 +510,8 @@ def train(model, games, cfg, device, checkpoint):
         adv = centered.flatten(0,1)/centered.std(unbiased=False).clamp_min(1e-4)
         clip = cfg["clip_ratio"]
         stride = model.local_features if isinstance(model, PosePolicy) else HUNTER_FEATURES
-        local_active = x[..., TEAM_FEATURES::stride].flatten(0,1)
+        local_active = (x[..., 10:19:3] if isinstance(model, PosePolicy) and model.version >= 6
+                        else x[..., TEAM_FEATURES::stride]).flatten(0,1)
         mask = local_active
         if not isinstance(model, PosePolicy):
             mask = torch.cat((torch.ones_like(local_active[:, :1]), local_active), -1)
@@ -492,9 +535,11 @@ def train(model, games, cfg, device, checkpoint):
         mean_deaths, mean_kills, mean_combos = rates.tolist()
         mean_reward = rewards.sum(0).mean().item()*10/seconds
         mean_rate_bonus = kill_rate_bonus.sum(0).mean().item()*10/seconds
+        mean_rate_penalty = -kill_rate_penalty.sum(0).mean().item()*10/seconds
         metrics = (f"deaths/10s={mean_deaths:.3f} kills/10s={mean_kills:.2f} "
                    f"combos/10s={mean_combos:.2f} reward/10s={mean_reward:+.2f} "
-                   f"kill_rate_bonus/10s={mean_rate_bonus:+.2f}")
+                   f"kill_rate_bonus/10s={mean_rate_bonus:+.2f} "
+                   f"kill_rate_penalty/10s={mean_rate_penalty:+.2f}")
         show_training_progress(update, cfg["updates"], metrics, saved)
 
 
@@ -529,10 +574,11 @@ def evaluate(model, games, cfg, device, mode_filter="all"):
         window_start = 0
         steps = game_steps(model, games, seeds, device, mode, seconds)
         for step_index, (obs, acts, _, _, counts, next_obs) in enumerate(steps, 1):
-            online = obs[..., TEAM_FEATURES::stride].bool()
+            formation_inputs = pose_control and model.version >= 6
+            online = (obs[..., 10:19:3] if formation_inputs else obs[..., TEAM_FEATURES::stride]).bool()
             eligible = online & (online.sum(-1, keepdim=True) >= 2)
             # Each death removes one online player, each respawn adds one.
-            end_online = sum(sum(row[TEAM_FEATURES::stride]) for row in next_obs)
+            end_online = sum(sum(row[10:19:3] if formation_inputs else row[TEAM_FEATURES::stride]) for row in next_obs)
             deaths = counts[:, 1:4].sum()
             groups = acts.new_zeros(())
             assists = acts.new_zeros(())
@@ -563,12 +609,14 @@ def preview_server(port, weights, bug_count):
         "/formation_view.js": ("text/javascript; charset=utf-8", folder / "web" / "formation_view.js"),
         "/formation_effects.js": ("text/javascript; charset=utf-8", folder / "web" / "formation_effects.js"),
         "/projectile_renderer.js": ("text/javascript; charset=utf-8", folder / "web" / "projectile_renderer.js"),
+        "/actor_renderer.js": ("text/javascript; charset=utf-8", folder / "web" / "actor_renderer.js"),
+        "/scene_renderer.js": ("text/javascript; charset=utf-8", folder / "web" / "scene_renderer.js"),
         "/workbench.css": ("text/css; charset=utf-8", source / "workbench.css"),
         "/workbench_bug.js": ("text/javascript; charset=utf-8", source / "workbench_bug.js"),
     }
     assets = {route: (mime, path.read_bytes()) for route, (mime, path) in pages.items()}
     assets['/workbench_bug.js'] = ('text/javascript; charset=utf-8',
-        subprocess.check_output(['node', str(folder / 'game_source.cjs')]))
+        subprocess.check_output(['node', str(folder / 'game' / 'game_source.cjs')]))
 
     assets["/arena-config.js"] = ("text/javascript", f"const bugCount = {bug_count};".encode())
 
@@ -629,7 +677,7 @@ def main(argv=None):
     p.add_argument("--init-checkpoint", type=Path, help="initialize a new training run with compatible policy weights")
     p.add_argument("--no-preview", action="store_true", help="train without a live arena")
     p.add_argument('--observation-profile', choices=OBSERVATION_PROFILES,
-                   help='inputs per drone: full 160, reduced 152, compact 97, bugs6 140, shots5 117, history2 144')
+                   help='inputs per drone: formation 99, full 160, reduced 152, compact 97, bugs6 140, shots5 117, history2 144')
     p.add_argument('--control-hz', type=int, choices=CONTROL_RATES, help='training policy decisions per game second')
     p.add_argument('--reactive-control', action=argparse.BooleanOptionalAction, default=None,
                    help='use per-frame legacy evasion beneath policy targets during training')
@@ -640,6 +688,8 @@ def main(argv=None):
         p.add_argument("--"+name.replace("_","-"), type=int)
     p.add_argument("--teammate-death-weight", type=float)
     p.add_argument('--kill-rate-reward-weight', type=float, help='weight of time-integrated rolling team kills/second')
+    p.add_argument('--kill-rate-target-per-s', type=float, help='minimum target team kills/second over the rolling window')
+    p.add_argument('--kill-rate-shortfall-penalty-weight', type=float, help='penalty per missing team kill/second, integrated over time')
     args = p.parse_args(argv)
     if args.init_checkpoint and (args.eval or args.simulate):
         p.error("--init-checkpoint applies only to training")
@@ -650,7 +700,7 @@ def main(argv=None):
     if args.reactive_control is not None and (args.eval or args.simulate):
         p.error('--reactive-control applies only to training; evaluation uses checkpoint metadata')
     cfg = json.loads(args.config.read_text())
-    profile = args.observation_profile or cfg.get('observation_profile', 'reduced')
+    profile = args.observation_profile or cfg.get('observation_profile', 'formation')
     control_hz = args.control_hz if args.control_hz is not None else cfg.get('control_hz', 1)
     if type(control_hz) is not int or control_hz not in CONTROL_RATES:
         p.error('control_hz must be a positive integer divisor of 60')
@@ -667,8 +717,13 @@ def main(argv=None):
         cfg["teammate_death_weight"] = args.teammate_death_weight
     if args.kill_rate_reward_weight is not None:
         cfg['kill_rate_reward_weight'] = args.kill_rate_reward_weight
+    for key in ('kill_rate_target_per_s', 'kill_rate_shortfall_penalty_weight'):
+        if getattr(args, key) is not None:
+            cfg[key] = getattr(args, key)
     cfg.setdefault('kill_rate_window_s', 5)
     cfg.setdefault('kill_rate_reward_weight', 1.0)
+    cfg.setdefault('kill_rate_target_per_s', 1.0)
+    cfg.setdefault('kill_rate_shortfall_penalty_weight', 1.0)
     cfg.setdefault("workers", 1)
     cfg.setdefault("train_seconds", 10)
     cfg.setdefault("eval_seconds", 10)
@@ -688,6 +743,10 @@ def main(argv=None):
     rate_weight = cfg['kill_rate_reward_weight']
     if type(rate_weight) not in (int, float) or not math.isfinite(rate_weight) or rate_weight < 0:
         p.error('kill_rate_reward_weight must be finite and nonnegative')
+    for key in ('kill_rate_target_per_s', 'kill_rate_shortfall_penalty_weight'):
+        value = cfg[key]
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            p.error(f'{key} must be finite and nonnegative')
     level_weight = cfg.get("death_level_weight", 0.0)
     if type(level_weight) not in (int, float) or not math.isfinite(level_weight) or level_weight < 0:
         p.error("death_level_weight must be finite and nonnegative")
@@ -743,7 +802,8 @@ def main(argv=None):
         hz = int(model.control_hz) if isinstance(model, PosePolicy) else 1
         reactive = isinstance(model, PosePolicy) and bool(model.reactive_control)
         with Games(cfg["workers"], bug_count, optimized=optimized, abilities=abilities,
-                   control_hz=hz, reactive_control=reactive) as games:
+                   control_hz=hz, reactive_control=reactive,
+                   formation=isinstance(model, PosePolicy) and model.version >= 6) as games:
             if not args.eval:
                 train(model, games, cfg, args.device, args.checkpoint)
             evaluate(model.eval(), games, cfg, args.device, args.eval_mode)

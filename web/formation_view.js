@@ -38,7 +38,9 @@
     let featureStride=0, featureIndices;
     const features=new Float64Array(layers.local_hidden.width);
     function poseFeatures(obs,index,start,stride) {
-      if (weights.observation_version >= 3) {
+      if (weights.observation_version >= 6) {
+        for (let j=0;j<features.length;j++) features[j]=obs[start+j];
+      } else if (weights.observation_version >= 3) {
         if (featureStride !== stride) {
           featureStride=stride;
           featureIndices=Array.from({length:3},(_,hunter)=>weights.input_indices.map(j=> {
@@ -67,7 +69,7 @@
       return Number(draw < 1/(1+Math.exp(-logit)));
     }
     window.wbFormation = {
-      observationVersion: weights.observation_version >= 4 ? 3 : Math.min(weights.observation_version ?? 1, 2),
+      observationVersion: weights.observation_version >= 6 ? 4 : weights.observation_version >= 4 ? 3 : Math.min(weights.observation_version ?? 1, 2),
       controlHz: weights.control_hz ?? 1,
       reactiveControl: Boolean(weights.reactive_control ?? 0),
       choose(obs) {

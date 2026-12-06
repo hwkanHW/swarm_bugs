@@ -3,13 +3,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 function gameSource() {
-  const rules = JSON.parse(fs.readFileSync(path.join(__dirname,'game_rules.json'),'utf8'));
+  const rules = JSON.parse(fs.readFileSync(path.join(__dirname,'../game_rules.json'),'utf8'));
   if (!Number.isFinite(rules.drone_projectile_speed_per_upgrade) || rules.drone_projectile_speed_per_upgrade < 0 ||
       !Number.isFinite(rules.bug_speed_multiplier) || rules.bug_speed_multiplier <= 0) {
     throw new Error('Game rules require a nonnegative projectile upgrade bonus and a positive bug speed multiplier.');
   }
   let source = fs.readFileSync(path.join(__dirname,
-    '../umi_physical_validation/scripts/tools/workbench_bug.js'), 'utf8');
+    '../../umi_physical_validation/scripts/tools/workbench_bug.js'), 'utf8');
   const marker = '...positions, ...spacing, ...threats, ...drones.flatMap';
   if (source.split(marker).length !== 2) {
     throw new Error('Game observation layout changed; update the heading extension.');
@@ -21,8 +21,56 @@ function gameSource() {
      ...drones.flatMap`);
   const controller = fs.readFileSync(path.join(__dirname, 'pose_controller.js'), 'utf8');
   const observation = fs.readFileSync(path.join(__dirname, 'optimized_observation.js'), 'utf8');
+  const formationObservation = fs.readFileSync(path.join(__dirname, 'formation_observation.js'), 'utf8');
   const projectileEvasion = fs.readFileSync(path.join(__dirname, 'projectile_evasion.js'), 'utf8');
+  const spatialQueries = fs.readFileSync(path.join(__dirname, 'spatial_queries.js'), 'utf8');
   const patches = [
+    [`  function nearest(x,y,entities=bugs) {
+    let closest = null, distance = Infinity;
+    for (const entity of entities) {
+      const d = Math.hypot(entity.x-x,entity.y-y);
+      if (entity.active && d<distance) { closest = entity; distance = d; }
+    }
+    return closest;
+  }`,
+     `  function nearest(x,y,entities=bugs) {
+    let closest=null,squared=Infinity,bestDX=Infinity,bestDY=Infinity;
+    for (const entity of entities) {
+      if (!entity.active) continue;
+      const dx=entity.x-x,dy=entity.y-y,d2=dx*dx+dy*dy;
+      if (distanceLess(dx,dy,d2,bestDX,bestDY,squared)) {
+        closest=entity; squared=d2; bestDX=dx; bestDY=dy;
+      }
+    }
+    return closest;
+  }`],
+    ['      let best, bestScore = -Infinity;\n      // Try sideways paths when the direct route is blocked by the screen edge.',
+     `      let bestX,bestY,bestScore=-Infinity;
+      // Try sideways paths when the direct route is blocked by the screen edge.`],
+    [`      for (const turn of [0, .8, -.8, 1.5, -1.5, 2.2, -2.2, Math.PI]) {
+        const {x:px,y:py} = screenPoint(x+Math.cos(away+turn)*90,y+Math.sin(away+turn)*90);`,
+     `      for (let i=0;i<8;i++) {
+        const angle=away+escapeTurns[i];
+        const px=bound(x+Math.cos(angle)*90,innerWidth),py=bound(y+Math.sin(angle)*90,innerHeight);`],
+    ['        const stride = Math.hypot(px-x,py-y);',
+     `        const sx=px-x,sy=py-y;
+        if (sx*sx+sy*sy < 400-1e-9) continue;
+        const stride = Math.hypot(sx,sy);`],
+    ['        const score = Math.hypot(px-droneX,py-droneY) + .6*stride;',
+     `        const ex=px-droneX,ey=py-droneY,remaining=bestScore-.6*stride;
+        const distance2=ex*ex+ey*ey,remaining2=remaining*remaining;
+        if (remaining > 0 && distance2 < remaining2-1e-12*Math.max(1,distance2,remaining2)) continue;
+        const score = Math.hypot(ex,ey) + .6*stride;`],
+    ['        if (score > bestScore) { best = {x:px,y:py}; bestScore = score; }',
+     '        if (score > bestScore) { bestX=px; bestY=py; bestScore=score; }'],
+    ['      return best;\n    }\n\n    let footholds',
+     '      return bestScore === -Infinity ? undefined : {x:bestX,y:bestY};\n    }\n\n    let footholds'],
+    ['    function move(now, dt, rush) {', '    function move(now, dt, rush) {\n      const metrics=viewportMetrics();'],
+    ['const alertRadius = Math.max(480, Math.hypot(innerWidth,innerHeight)*.72);', 'const alertRadius = metrics.alertRadius;'],
+    ['const edgeBand = Math.min(50, Math.min(innerWidth,innerHeight)*.065);', 'const edgeBand = metrics.edgeBand;'],
+    ['const rallyRadius = Math.min(380, Math.max(190, Math.hypot(innerWidth,innerHeight)*.23));',
+     'const rallyRadius = viewportMetrics().rallyRadius;'],
+    ['    const previous = new Map();', '    const previous=previousStates; previous.clear();'],
     ['  const pelletSpeed = 460;',
      `  const pelletSpeed = 460;
   const bugSpeedMultiplier = ${rules.bug_speed_multiplier};
@@ -41,9 +89,35 @@ function gameSource() {
      'Math.hypot(prey.x-drone.x,prey.y-drone.y)/hunterPelletSpeed(drone)'],
     // Allow drone fire below 180 total shots, plus four enemy-only slots.
     ['  const maxShots = 64;', '  const maxShots = 184;'],
+    ['    const {rotor,bearing,flashUntil} = drone;',
+     '    if (window.wbActorRenderer) { window.wbActorRenderer.drone(drone); return; }\n    const {rotor,bearing,flashUntil} = drone;'],
+    ['      scanLetters(performance.now());',
+     `      if (window.wbActorRenderer) {
+        window.wbActorRenderer.bug(canvas,x,y,heading,gait,hue,blue,performance.now());
+        return;
+      }
+      scanLetters(performance.now());`],
+    ["        canvas.style.transform = 'translate('+x+'px,'+y+'px) scale('+shrink+')';",
+     `        if (window.wbActorRenderer) window.wbActorRenderer.shrink(canvas,shrink);
+        else canvas.style.transform = 'translate('+x+'px,'+y+'px) scale('+shrink+')';`],
+    [`    function dodge(now) {
+      for (const shot of shots) {`,
+     `    function dodge(now) {
+      for (const candidate of nearbyFriendlyShots(x,y,reactionRange)) {
+        const shot = candidate.shot ?? candidate;`],
+    ['    for (const bug of bugs) {\n      if (bug.active) previous.set(bug,{x:bug.x,y:bug.y});',
+     '    beginFrameQueries();\n    for (const bug of bugs) {\n      if (bug.active) previous.set(bug,{x:bug.x,y:bug.y});'],
+    ['      const inFlight = shots.length;', '      prepareControllerQueries();\n      const inFlight = shots.length;'],
     ['    if (!document.hidden && !reduced.matches && !(movementOnly && !formation.headless)) frame = requestAnimationFrame(tick);',
-     `    if (!formation?.headless) window.renderFormationLinks?.(drones,now,dt);
-    if (!formation?.headless) window.renderProjectiles?.(shots);
+     `    frameQueries.active=false;
+    if (!formation?.headless) {
+      if (window.wbSceneRenderer) window.wbSceneRenderer.draw(drones,shots,now,dt);
+      else {
+        window.wbActorRenderer?.flush(now);
+        window.renderFormationLinks?.(drones,now,dt);
+        window.renderProjectiles?.(shots);
+      }
+    }
     if (!document.hidden && !reduced.matches && !(movementOnly && !formation.headless)) frame = requestAnimationFrame(tick);`],
     [`    const dot = document.createElement('i');
     shotLayer.append(dot);`,
@@ -53,8 +127,11 @@ function gameSource() {
     ["    dot.style.translate = x+'px '+y+'px';", "    if (dot) dot.style.translate = x+'px '+y+'px';"],
     ['        shot.dot.remove();', '        shot.dot?.remove();'],
     ["        shot.dot.style.translate = shot.x+'px '+shot.y+'px';", "        if (shot.dot) shot.dot.style.translate = shot.x+'px '+shot.y+'px';"],
-    ['      shotLayer.replaceChildren();', '      shotLayer.replaceChildren();\n      window.renderProjectiles?.(shots);'],
+    ['      shotLayer.replaceChildren();',
+     '      shotLayer.replaceChildren();\n      if (window.wbSceneRenderer) window.wbSceneRenderer.clear();\n      else window.renderProjectiles?.(shots);'],
     // Decorative text footholds trigger browser layout queries; the arena uses procedural feet.
+    ['  function nearbySectors(drone) {',
+     '  function nearbySectors(drone) {\n    if (formation?.observationVersion >= 4) return missingSectors;'],
     [`      nextScan = now + 90;
       const found = [];`,
      `      nextScan = now + 90;
@@ -72,14 +149,9 @@ function gameSource() {
         const vx = step*shot.ux-(entity.x-start.x), vy = step*shot.uy-(entity.y-start.y);`,
      `      const side = shot.blue ? 1 : 0;
       if (!targetGroups[side]) {
-        targetGroups[side] = [];
-        for (const entity of (shot.blue ? drones : bugs)) {
-          const start = previous.get(entity);
-          if (entity.active && start) targetGroups[side].push({entity,x:start.x,y:start.y,
-            dx:entity.x-start.x,dy:entity.y-start.y});
-        }
+        targetGroups[side] = prepareCollisionTargets(side,previous);
       }
-      for (const target of targetGroups[side]) {
+      for (const target of collisionCandidates(shot,step,targetGroups[side])) {
         const entity = target.entity;
         if (!entity.active) continue;
         const rx = shot.x-target.x, ry = shot.y-target.y;
@@ -128,7 +200,7 @@ function gameSource() {
     ['...nearbySectors(d)];',
      `...nearbySectors(d), ...incomingShotObservation(d)];`],
     ['  function teamObservation(now) {',
-     observation + `\n  function incomingShotObservation(drone) {
+     formationObservation + '\n' + observation + `\n  function incomingShotObservation(drone) {
     const result = [];
     if (drone.active) {
       const incoming = shots.filter(shot => shot.blue).map(shot => ({
@@ -142,8 +214,9 @@ function gameSource() {
     while (result.length < 50) result.push(0);
     return result;
   }
-  function teamObservation(now) {`],
-    ['  function tick(now) {', projectileEvasion + '\n' + controller + '\n  function tick(now) {'],
+  function teamObservation(now) {
+    if (formation?.observationVersion >= 4) return formationTeamObservation(now);`],
+    ['  function tick(now) {', spatialQueries + '\n' + projectileEvasion + '\n' + controller + '\n  function tick(now) {'],
     ['const mode = Array.isArray(choice) ? choice[0] : choice;',
      `formation.poseControl = Boolean(choice && !Array.isArray(choice) && choice.poses);
           if (formation.poseControl) setPoseTargets(choice.poses,now);
@@ -155,7 +228,8 @@ function gameSource() {
         const groupedBugs = clusteredBugs();`],
     ['    drone.moveAction = 0;', '    drone.moveAction = 0;\n    drone.targetPose = null;\n    drone.targetFireMode = null;\n    drone.ruleControl = false;\n    drone.projectileHoldUntil = 0;'],
     ['previous.set(drone,{x:drone.x,y:drone.y});',
-     'previous.set(drone,{x:drone.x,y:drone.y,bearing:drone.bearing});'],
+     'recordPrevious(previous,drone,true);'],
+    ['previous.set(bug,{x:bug.x,y:bug.y});', 'recordPrevious(previous,bug);'],
     ['      if (!movementOnly || formation.arcade) {',
      `      for (const drone of drones) {
         const start = previous.get(drone);
