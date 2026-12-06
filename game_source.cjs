@@ -3,6 +3,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 function gameSource() {
+  const rules = JSON.parse(fs.readFileSync(path.join(__dirname,'game_rules.json'),'utf8'));
+  if (!Number.isFinite(rules.drone_projectile_speed_per_upgrade) || rules.drone_projectile_speed_per_upgrade < 0 ||
+      !Number.isFinite(rules.bug_speed_multiplier) || rules.bug_speed_multiplier <= 0) {
+    throw new Error('Game rules require a nonnegative projectile upgrade bonus and a positive bug speed multiplier.');
+  }
   let source = fs.readFileSync(path.join(__dirname,
     '../umi_physical_validation/scripts/tools/workbench_bug.js'), 'utf8');
   const marker = '...positions, ...spacing, ...threats, ...drones.flatMap';
@@ -18,11 +23,37 @@ function gameSource() {
   const observation = fs.readFileSync(path.join(__dirname, 'optimized_observation.js'), 'utf8');
   const projectileEvasion = fs.readFileSync(path.join(__dirname, 'projectile_evasion.js'), 'utf8');
   const patches = [
+    ['  const pelletSpeed = 460;',
+     `  const pelletSpeed = 460;
+  const bugSpeedMultiplier = ${rules.bug_speed_multiplier};
+  const projectileSpeedPerUpgrade = ${rules.drone_projectile_speed_per_upgrade};
+  function hunterPelletSpeed(drone) {
+    return pelletSpeed*(1+projectileSpeedPerUpgrade*upgradeProgress(drone.kills));
+  }
+  function shotSpeed(shot) { return shot.speed ?? pelletSpeed; }`],
+    ['dt*(rush ? 495 : dodging ? 380 : glyph ? 770 : fleeing ? escapeSpeed : 135)',
+     'dt*bugSpeedMultiplier*(rush ? 495 : dodging ? 380 : glyph ? 770 : fleeing ? escapeSpeed : 135)'],
+    ['    shots.push({x,y,ux,uy,dot,blue,source,comboTile,teamLife});',
+     `    const speed = blue ? pelletSpeed : hunterPelletSpeed(source);
+    shots.push({x,y,ux,uy,speed,dot,blue,source,comboTile,teamLife});`],
+    ['      const shot = shots[i];', '      const shot = shots[i];\n      const step = dt*shotSpeed(shot);'],
+    ['Math.hypot(prey.x-drone.x,prey.y-drone.y)/pelletSpeed',
+     'Math.hypot(prey.x-drone.x,prey.y-drone.y)/hunterPelletSpeed(drone)'],
     // Allow drone fire below 180 total shots, plus four enemy-only slots.
     ['  const maxShots = 64;', '  const maxShots = 184;'],
     ['    if (!document.hidden && !reduced.matches && !(movementOnly && !formation.headless)) frame = requestAnimationFrame(tick);',
      `    if (!formation?.headless) window.renderFormationLinks?.(drones,now,dt);
+    if (!formation?.headless) window.renderProjectiles?.(shots);
     if (!document.hidden && !reduced.matches && !(movementOnly && !formation.headless)) frame = requestAnimationFrame(tick);`],
+    [`    const dot = document.createElement('i');
+    shotLayer.append(dot);`,
+     `    const dot = formation?.headless || window.renderProjectiles ? null : document.createElement('i');
+    if (dot) shotLayer.append(dot);`],
+    ["    if (!blue) {\n      dot.className = \"drone-pellet\";", "    if (dot && !blue) {\n      dot.className = \"drone-pellet\";"],
+    ["    dot.style.translate = x+'px '+y+'px';", "    if (dot) dot.style.translate = x+'px '+y+'px';"],
+    ['        shot.dot.remove();', '        shot.dot?.remove();'],
+    ["        shot.dot.style.translate = shot.x+'px '+shot.y+'px';", "        if (shot.dot) shot.dot.style.translate = shot.x+'px '+shot.y+'px';"],
+    ['      shotLayer.replaceChildren();', '      shotLayer.replaceChildren();\n      window.renderProjectiles?.(shots);'],
     // Decorative text footholds trigger browser layout queries; the arena uses procedural feet.
     [`      nextScan = now + 90;
       const found = [];`,
@@ -33,7 +64,6 @@ function gameSource() {
     [`  function advanceShots(now,dt,previous,inFlight) {
     const step = dt*pelletSpeed;`,
      `  function advanceShots(now,dt,previous,inFlight) {
-    const step = dt*pelletSpeed;
     const targetGroups = [null,null];`],
     [`      for (const entity of (shot.blue ? drones : bugs)) {
         const start = previous.get(entity);
@@ -105,7 +135,8 @@ function gameSource() {
         shot, dx:shot.x-drone.x, dy:shot.y-drone.y
       })).sort((a,b) => a.dx*a.dx+a.dy*a.dy-b.dx*b.dx-b.dy*b.dy).slice(0,10);
       for (const {shot, dx, dy} of incoming) {
-        result.push(1, dx/240, dy/240, shot.ux*pelletSpeed/460, shot.uy*pelletSpeed/460);
+        const speed = shotSpeed(shot);
+        result.push(1, dx/240, dy/240, shot.ux*speed/460, shot.uy*speed/460);
       }
     }
     while (result.length < 50) result.push(0);

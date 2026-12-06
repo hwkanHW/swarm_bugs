@@ -1,7 +1,7 @@
 {
   "updates": 2000,
-  "bug_count": 36,
-  "envs": 20,
+  "bug_count": 50,
+  "envs": 50,
   "train_seconds": 120,
   "workers": 8,
   "observation_profile": "reduced",

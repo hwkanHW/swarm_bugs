@@ -562,6 +562,7 @@ def preview_server(port, weights, bug_count):
         "/": ("text/html; charset=utf-8", folder / "web" / "index.html"),
         "/formation_view.js": ("text/javascript; charset=utf-8", folder / "web" / "formation_view.js"),
         "/formation_effects.js": ("text/javascript; charset=utf-8", folder / "web" / "formation_effects.js"),
+        "/projectile_renderer.js": ("text/javascript; charset=utf-8", folder / "web" / "projectile_renderer.js"),
         "/workbench.css": ("text/css; charset=utf-8", source / "workbench.css"),
         "/workbench_bug.js": ("text/javascript; charset=utf-8", source / "workbench_bug.js"),
     }

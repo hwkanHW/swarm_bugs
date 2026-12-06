@@ -7,7 +7,9 @@
   const links = [
     {a:0,b:1,alpha:0}, {a:1,b:2,alpha:0}, {a:2,b:0,alpha:0}
   ];
-  let width=0, height=0, scale=0, dirty=false;
+  const nodeStrength=new Float64Array(3);
+  const linkStrokes=[[10,.055],[4,.14],[1.15,.62]];
+  let width=0, height=0, scale=0, dirty=null;
 
   window.renderFormationLinks = (drones,now,dt) => {
     const ratio = Math.min(devicePixelRatio || 1,1.5);
@@ -16,14 +18,14 @@
       canvas.width=Math.ceil(width*scale); canvas.height=Math.ceil(height*scale);
       canvas.style.width=width+'px'; canvas.style.height=height+'px';
       ctx.setTransform(scale,0,0,scale,0,0);
-      dirty=false;
+      dirty=null;
     }
-    if (dirty) ctx.clearRect(0,0,width,height);
-    dirty=false;
+    if (dirty) ctx.clearRect(dirty.x,dirty.y,dirty.width,dirty.height);
+    dirty=null;
     const reach = Math.min(260,Math.max(140,Math.min(width,height)*.6));
     const blend = 1-Math.exp(-Math.min(Math.max(dt || 0,0),.05)*9);
     const time = reduced.matches ? 0 : now/1000;
-    const nodeStrength = [0,0,0];
+    nodeStrength.fill(0);
     let visible=false;
     for (const link of links) {
       const a=drones[link.a], b=drones[link.b];
@@ -38,10 +40,16 @@
       visible=true;
     }
     if (!visible) return;
-    dirty=true;
+    let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+    for (let i=0;i<3;i++) {
+      if (!nodeStrength[i]) continue;
+      minX=Math.min(minX,drones[i].x); maxX=Math.max(maxX,drones[i].x);
+      minY=Math.min(minY,drones[i].y); maxY=Math.max(maxY,drones[i].y);
+    }
+    dirty={x:minX-32,y:minY-32,width:maxX-minX+64,height:maxY-minY+64};
 
     // A translucent energy sail appears only when all three links are present.
-    const cohesion=Math.min(...links.map(link=>link.alpha));
+    const cohesion=Math.min(links[0].alpha,links[1].alpha,links[2].alpha);
     if (cohesion > .01) {
       const [a,b,c]=drones;
       const cx=(a.x+b.x+c.x)/3, cy=(a.y+b.y+c.y)/3;
@@ -68,7 +76,7 @@
       if (!link.alpha) continue;
       const a=drones[link.a], b=drones[link.b], alpha=link.alpha;
       // Layered strokes give a glow without costly full-screen blur filters.
-      for (const [lineWidth,opacity] of [[10,.055],[4,.14],[1.15,.62]]) {
+      for (const [lineWidth,opacity] of linkStrokes) {
         ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y);
         ctx.lineWidth=lineWidth; ctx.strokeStyle=`rgba(20,157,214,${opacity*alpha})`; ctx.stroke();
       }

@@ -16,6 +16,7 @@ dd{margin:0;font:650 20px/1.2 Inter,system-ui,sans-serif;font-variant-numeric:ta
 #wb-shots i{background:rgba(45,94,122,.63)}
 #wb-shots i.drone-pellet{left:-6px;top:-0.75px;width:6px;height:1.5px}
 #wb-formation-links{position:fixed;inset:0;width:100%;height:100%;z-index:2099;pointer-events:none}
+#wb-projectiles{position:fixed;inset:0;width:100%;height:100%;z-index:2100;pointer-events:none}
 #wb-team-score{z-index:2200}
 </style>
 <main id="wb-team-score" aria-label="对局统计">
@@ -23,11 +24,10 @@ dd{margin:0;font:650 20px/1.2 Inter,system-ui,sans-serif;font-variant-numeric:ta
 <section class="side"><h2>hunter</h2><dl><div><dt>击杀</dt><dd id="total">0</dd></div><div><dt>死亡</dt><dd id="hunter-deaths">0</dd></div></dl></section>
 <section class="side"><h2>bugs</h2><dl><div><dt>击杀</dt><dd id="bug-kills">0</dd></div><div><dt>死亡</dt><dd id="bug-deaths">0</dd></div></dl></section>
 </div>
-<span id="formation-mode" hidden></span>
-<span id="hunter-moves" hidden></span>
 </main>
 <div id="wb-shots" aria-hidden="true"></div>
 <canvas id="wb-formation-links" aria-hidden="true"></canvas>
+<canvas id="wb-projectiles" aria-hidden="true"></canvas>
 <script src="/arena-config.js"></script>
 <script>
 for (let i=0; i<bugCount+3; i++) {
@@ -56,5 +56,6 @@ board.addEventListener('wb-drone-down',()=>{
 <script src="/team_policy.js"></script>
 <script src="/formation_view.js"></script>
 <script src="/formation_effects.js"></script>
+<script src="/projectile_renderer.js"></script>
 <script src="/workbench_bug.js"></script>
 </html>

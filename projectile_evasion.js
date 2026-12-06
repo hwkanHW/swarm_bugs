@@ -9,6 +9,7 @@ function projectilePathRisk(drone, goal, speed, incoming) {
   const end = {x:drone.x+vx*movingTime,y:drone.y+vy*movingTime};
   let clearance = Infinity, threatTime = Infinity;
   for (const shot of incoming) {
+    const projectileSpeed = shotSpeed(shot);
     for (let segment=0;segment<2;segment++) {
       const start = segment === 0 ? 0 : movingTime;
       const duration = segment === 0 ? movingTime : horizon-movingTime;
@@ -16,9 +17,9 @@ function projectilePathRisk(drone, goal, speed, incoming) {
       if (duration <= 0) continue;
       const ownX = start === 0 ? drone.x : end.x;
       const ownY = start === 0 ? drone.y : end.y;
-      const rx = shot.x+shot.ux*pelletSpeed*start-ownX;
-      const ry = shot.y+shot.uy*pelletSpeed*start-ownY;
-      const rvx = shot.ux*pelletSpeed-ownVX, rvy = shot.uy*pelletSpeed-ownVY;
+      const rx = shot.x+shot.ux*projectileSpeed*start-ownX;
+      const ry = shot.y+shot.uy*projectileSpeed*start-ownY;
+      const rvx = shot.ux*projectileSpeed-ownVX, rvy = shot.uy*projectileSpeed-ownVY;
       const speed2 = rvx*rvx+rvy*rvy;
       const t = speed2 > 1e-8 ? Math.max(0,Math.min(duration,-(rx*rvx+ry*rvy)/speed2)) : 0;
       const gap = Math.hypot(rx+rvx*t,ry+rvy*t);

@@ -38,7 +38,7 @@ function aimByRules(drone,now,dt,previous,dx,dy) {
   }
   updateFireMode(drone,now,enemy,moving ? dx : Math.cos(drone.bearing),moving ? dy : Math.sin(drone.bearing));
   const start = previous?.get(enemy);
-  const lead = start && dt > 0 ? Math.min(.2,Math.hypot(enemy.x-drone.x,enemy.y-drone.y)/pelletSpeed)/dt : 0;
+  const lead = start && dt > 0 ? Math.min(.2,Math.hypot(enemy.x-drone.x,enemy.y-drone.y)/hunterPelletSpeed(drone))/dt : 0;
   const x = enemy.x+(start ? enemy.x-start.x : 0)*lead;
   const y = enemy.y+(start ? enemy.y-start.y : 0)*lead;
   const angle = Math.atan2(y-drone.y,x-drone.x)-(drone.rearFire ? Math.PI : 0);
