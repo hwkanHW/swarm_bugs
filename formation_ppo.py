@@ -1,4 +1,4 @@
-"""PPO target poses for three independently controlled arcade sprites."""
+"""Centralized PPO target positions for a three-sprite arcade team."""
 import argparse
 import math
 import json
@@ -22,11 +22,14 @@ TEAM_FEATURES = 34
 HUNTER_FEATURES = 92
 POSE_FEATURES = 121
 FORMATION_FEATURES = 99
-OBSERVATION_PROFILES = ('full', 'reduced', 'compact', 'bugs6', 'shots5', 'history2', 'formation')
+CENTRAL_FEATURES = 96
+OBSERVATION_PROFILES = ('full', 'reduced', 'compact', 'bugs6', 'shots5', 'history2', 'formation', 'central')
 CONTROL_RATES = tuple(hz for hz in range(1, 61) if 60 % hz == 0)
 
 
 def pose_input_indices(profile, abilities=False):
+    if profile == 'central':
+        return [index for index in pose_input_indices('formation') if index not in (1020, 1021, 1022)]
     if profile == 'formation':
         # Semantic IDs allow safe migration without confusing new grid fields
         # with the old local enemy/projectile slots. Positions and arena match.
@@ -52,14 +55,14 @@ def pose_input_indices(profile, abilities=False):
 
 class Games:
     def __init__(self, workers=1, bug_count=19, optimized=False, abilities=False, control_hz=1, reactive_control=False,
-                 formation=False):
+                 formation=False, central=False):
         if type(control_hz) is not int or control_hz not in CONTROL_RATES:
             raise ValueError('control_hz must be a positive integer divisor of 60')
         self.bug_count = bug_count
         self.limit = workers
         self.workers = []
         self.batch_size = 0
-        self.observation_mode = 'formation' if formation else 'abilities' if abilities else 'optimized' if optimized else 'legacy'
+        self.observation_mode = 'central' if central else 'formation' if formation else 'abilities' if abilities else 'optimized' if optimized else 'legacy'
         self.control_hz = control_hz
         self.reactive_control = reactive_control
 
@@ -197,13 +200,18 @@ class PoseActionDistribution:
 
 class PosePolicy(nn.Module):
     legacy = False
+    centralized = False
 
     def __init__(self, optimized=True, profile=None, version=None, control_hz=None, reactive_control=None):
         super().__init__()
         if profile is None:
             profile = 'formation' if optimized and (version is None or version >= 6) else 'reduced'
+        if profile == 'central':
+            raise ValueError('Use JointPosePolicy for the centralized profile')
         self.optimized = optimized
         self.version = version if version is not None else 6 if optimized and profile == 'formation' else 5 if optimized else 1
+        if self.version >= 7:
+            raise ValueError('Use JointPosePolicy for centralized checkpoints')
         if self.version >= 6 and profile != 'formation':
             raise ValueError('Observation version 6 requires the formation profile')
         if self.version < 6 and self.version >= 3 and profile == 'formation':
@@ -275,6 +283,8 @@ class PosePolicy(nn.Module):
         return torch.cat((pose, action[..., 4:]), -1) if self.version >= 4 else pose
 
     def initialize(self, state):
+        if 'joint_actor.weight' in state:
+            raise ValueError('Centralized checkpoints require JointPosePolicy and the central profile')
         if self.version >= 3:
             old_version = int(state.get('observation_version', 1))
             if old_version < 2:
@@ -361,6 +371,100 @@ class PosePolicy(nn.Module):
         self.local_value.load_state_dict(previous.local_value.state_dict())
 
 
+class MaskedJointNormal:
+    """One joint likelihood; unavailable sprite coordinates contribute no gradient."""
+    def __init__(self, mean, std, online):
+        self.base_dist = Normal(mean, std)
+        self.mask = online.repeat_interleave(2, -1).to(mean.dtype)
+
+    @property
+    def mean(self):
+        return self.base_dist.mean
+
+    def sample(self):
+        return self.base_dist.sample()
+
+    def log_prob(self, action):
+        return (self.base_dist.log_prob(action)*self.mask).sum(-1)
+
+    def entropy(self):
+        return (self.base_dist.entropy()*self.mask).sum(-1)
+
+
+class JointPosePolicy(PosePolicy):
+    """One team encoder, a six-coordinate actor and one team value head."""
+    centralized = True
+
+    def __init__(self, control_hz=1, reactive_control=True):
+        nn.Module.__init__(self)
+        if type(control_hz) is not int or control_hz not in CONTROL_RATES:
+            raise ValueError('control_hz must be a positive integer divisor of 60')
+        self.optimized = True
+        self.version = 7
+        self.local_features = CENTRAL_FEATURES
+        for name, value in (('observation_version', 7), ('control_hz', control_hz),
+                            ('reactive_control', int(reactive_control)),
+                            ('observation_profile', OBSERVATION_PROFILES.index('central'))):
+            self.register_buffer(name, torch.tensor(value))
+        self.register_buffer('input_indices', torch.tensor(pose_input_indices('central')))
+        self.joint_hidden = nn.Linear(CENTRAL_FEATURES, 96)
+        self.joint_actor = nn.Linear(96, 6)
+        self.joint_value = nn.Linear(96, 1)
+        self.joint_log_std = nn.Parameter(torch.full((6,), -.7))
+        nn.init.orthogonal_(self.joint_actor.weight, gain=.01)
+        nn.init.zeros_(self.joint_actor.bias)
+
+    def online(self, obs):
+        return obs[..., :18].unflatten(-1, (3, 6))[..., 0].bool()
+
+    def forward(self, obs):
+        h = self.joint_hidden(obs).tanh()
+        mean = self.joint_actor(h)
+        policy = MaskedJointNormal(mean, self.joint_log_std.clamp(-3, 1).exp(), self.online(obs))
+        return policy, self.joint_value(h).squeeze(-1)
+
+    def targets(self, action, obs=None):
+        positions = obs[..., :18].unflatten(-1, (3, 6))[..., 1:3]
+        target = (positions+.25*action.unflatten(-1, (3, 2)).tanh()).clamp(0, 1)
+        return torch.where(self.online(obs).unsqueeze(-1), target, positions)
+
+    def initialize(self, state):
+        if 'joint_actor.weight' in state:
+            metadata = {key:getattr(self, key) for key in
+                        ('observation_version', 'observation_profile', 'input_indices', 'control_hz', 'reactive_control')}
+            self.load_state_dict({**state, **metadata})
+            return
+        # Fold each old identity embedding into its hidden bias. All six actor
+        # rows can then learn from every hidden unit, including other roles.
+        previous = PosePolicy(profile='formation', control_hz=int(self.control_hz),
+                              reactive_control=bool(self.reactive_control)).to(self.joint_hidden.weight.device)
+        previous.initialize(state)
+        keep = [i for i, index in enumerate(previous.input_indices.tolist()) if index not in (1020, 1021, 1022)]
+        identity = [previous.input_indices.tolist().index(1020+i) for i in range(3)]
+        with torch.no_grad():
+            self.joint_actor.weight.zero_()
+            for i in range(3):
+                block = slice(i*32, (i+1)*32)
+                self.joint_hidden.weight[block].copy_(previous.local_hidden.weight[:, keep])
+                self.joint_hidden.bias[block].copy_(previous.local_hidden.bias+previous.local_hidden.weight[:, identity[i]])
+                self.joint_actor.weight[i*2:i*2+2, block].copy_(previous.pose_actor.weight)
+                self.joint_actor.bias[i*2:i*2+2].copy_(previous.pose_actor.bias)
+                self.joint_log_std[i*2:i*2+2].copy_(previous.pose_log_std)
+                self.joint_value.weight[:, block].copy_(previous.local_value.weight/3)
+            self.joint_value.bias.copy_(previous.local_value.bias)
+        print('Migrated the shared actor into one 96-input, 6-output team policy; '
+              'initialized the team critic from the mean of old values.', flush=True)
+
+
+def policy_online(model, obs):
+    if getattr(model, 'centralized', False):
+        return model.online(obs)
+    if isinstance(model, PosePolicy) and model.version >= 6:
+        return obs[..., 10:19:3].bool()
+    stride = model.local_features if isinstance(model, PosePolicy) else HUNTER_FEATURES
+    return obs[..., TEAM_FEATURES::stride].bool()
+
+
 def write_atomic(path, write):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
@@ -386,8 +490,12 @@ def game_steps(model, games, seeds, device, mode, seconds):
         raise ValueError('sampler control_hz must match the policy checkpoint')
     if isinstance(model, PosePolicy) and bool(model.reactive_control) != games.reactive_control:
         raise ValueError('sampler reactive_control must match the policy checkpoint')
-    if isinstance(model, PosePolicy) and (model.version >= 6) != (games.observation_mode == 'formation'):
-        raise ValueError('sampler observation mode must match the policy checkpoint')
+    if isinstance(model, PosePolicy):
+        expected = 'central' if model.centralized else 'formation' if model.version >= 6 else None
+        if expected and games.observation_mode != expected:
+            raise ValueError('sampler observation mode must match the policy checkpoint')
+        if not expected and games.observation_mode in ('formation', 'central'):
+            raise ValueError('sampler observation mode must match the policy checkpoint')
     obs = games.request(seeds=seeds)["obs"]
     for _ in range(seconds * games.control_hz):
         x = torch.tensor(obs, device=device, dtype=torch.float32)
@@ -491,7 +599,9 @@ def train(model, games, cfg, device, checkpoint):
                                  counts[..., 5:6], cfg.get("formation_combo_bonus", 0.0),
                                  counts[..., 6:9], cfg.get("death_level_weight", 0.0),
                                  kill_rate_bonus=kill_rate_bonus, kill_rate_penalty=kill_rate_penalty)
-        if isinstance(model, PosePolicy):
+        if getattr(model, 'centralized', False):
+            rewards = rewards[..., 0]
+        elif isinstance(model, PosePolicy):
             rewards = rewards[..., 1:]
         next_value = torch.zeros_like(values[-1])
         gae = torch.zeros_like(next_value)
@@ -509,10 +619,8 @@ def train(model, games, cfg, device, checkpoint):
         centered[:, 1:paired:2] -= advantages[:, :paired:2]
         adv = centered.flatten(0,1)/centered.std(unbiased=False).clamp_min(1e-4)
         clip = cfg["clip_ratio"]
-        stride = model.local_features if isinstance(model, PosePolicy) else HUNTER_FEATURES
-        local_active = (x[..., 10:19:3] if isinstance(model, PosePolicy) and model.version >= 6
-                        else x[..., TEAM_FEATURES::stride]).flatten(0,1)
-        mask = local_active
+        local_active = policy_online(model, x).flatten(0,1)
+        mask = local_active.any(-1) if getattr(model, 'centralized', False) else local_active
         if not isinstance(model, PosePolicy):
             mask = torch.cat((torch.ones_like(local_active[:, :1]), local_active), -1)
         for _ in range(cfg["epochs"]):
@@ -563,7 +671,6 @@ def evaluate(model, games, cfg, device, mode_filter="all"):
     interval = cfg.get("eval_report_every", 30)
     torch.manual_seed(cfg["seed"]+1)
     pose_control = isinstance(model, PosePolicy)
-    stride = model.local_features if pose_control else HUNTER_FEATURES
     defaults = ("greedy", "sample") if pose_control else ("original", "split", "group", "greedy", "sample")
     modes = defaults if mode_filter == "all" else (mode_filter,)
     for mode in modes:
@@ -574,11 +681,10 @@ def evaluate(model, games, cfg, device, mode_filter="all"):
         window_start = 0
         steps = game_steps(model, games, seeds, device, mode, seconds)
         for step_index, (obs, acts, _, _, counts, next_obs) in enumerate(steps, 1):
-            formation_inputs = pose_control and model.version >= 6
-            online = (obs[..., 10:19:3] if formation_inputs else obs[..., TEAM_FEATURES::stride]).bool()
+            online = policy_online(model, obs)
             eligible = online & (online.sum(-1, keepdim=True) >= 2)
             # Each death removes one online player, each respawn adds one.
-            end_online = sum(sum(row[10:19:3] if formation_inputs else row[TEAM_FEATURES::stride]) for row in next_obs)
+            end_online = policy_online(model, torch.as_tensor(next_obs, device=device)).sum()
             deaths = counts[:, 1:4].sum()
             groups = acts.new_zeros(())
             assists = acts.new_zeros(())
@@ -677,7 +783,7 @@ def main(argv=None):
     p.add_argument("--init-checkpoint", type=Path, help="initialize a new training run with compatible policy weights")
     p.add_argument("--no-preview", action="store_true", help="train without a live arena")
     p.add_argument('--observation-profile', choices=OBSERVATION_PROFILES,
-                   help='inputs per drone: formation 99, full 160, reduced 152, compact 97, bugs6 140, shots5 117, history2 144')
+                   help='team inputs: central 96; per-drone inputs: formation 99, full 160, reduced 152, compact 97, bugs6 140, shots5 117, history2 144')
     p.add_argument('--control-hz', type=int, choices=CONTROL_RATES, help='training policy decisions per game second')
     p.add_argument('--reactive-control', action=argparse.BooleanOptionalAction, default=None,
                    help='use per-frame legacy evasion beneath policy targets during training')
@@ -700,7 +806,7 @@ def main(argv=None):
     if args.reactive_control is not None and (args.eval or args.simulate):
         p.error('--reactive-control applies only to training; evaluation uses checkpoint metadata')
     cfg = json.loads(args.config.read_text())
-    profile = args.observation_profile or cfg.get('observation_profile', 'formation')
+    profile = args.observation_profile or cfg.get('observation_profile', 'central')
     control_hz = args.control_hz if args.control_hz is not None else cfg.get('control_hz', 1)
     if type(control_hz) is not int or control_hz not in CONTROL_RATES:
         p.error('control_hz must be a positive integer divisor of 60')
@@ -767,7 +873,11 @@ def main(argv=None):
     torch.set_num_threads(1)
     if args.eval:
         state = torch.load(args.checkpoint, map_location=args.device, weights_only=True)
-        if 'pose_actor.weight' in state:
+        if 'joint_actor.weight' in state:
+            model = JointPosePolicy(control_hz=int(state.get('control_hz', 1)),
+                                    reactive_control=bool(state.get('reactive_control', 0))).to(args.device)
+            model.initialize(state)
+        elif 'pose_actor.weight' in state:
             version = int(state.get('observation_version', 1))
             saved_profile = OBSERVATION_PROFILES[int(state.get('observation_profile', 1))]
             saved_hz = int(state.get('control_hz', 1))
@@ -779,7 +889,8 @@ def main(argv=None):
             model.legacy = "local_actor.weight" not in state
             model.load_policy_weights(state)
     else:
-        model = PosePolicy(profile=profile, control_hz=control_hz, reactive_control=reactive).to(args.device)
+        model = (JointPosePolicy(control_hz=control_hz, reactive_control=reactive) if profile == 'central'
+                 else PosePolicy(profile=profile, control_hz=control_hz, reactive_control=reactive)).to(args.device)
         if args.init_checkpoint:
             state = torch.load(args.init_checkpoint, map_location=args.device, weights_only=True)
             model.initialize(state)
@@ -788,7 +899,9 @@ def main(argv=None):
     print(torch.cuda.get_device_name() if args.device == "cuda" else "CPU", flush=True)
     if isinstance(model, PosePolicy):
         low_level = 'reactive' if bool(model.reactive_control) else 'target'
-        print(f'Observation version={model.version} inputs/drone={model.local_hidden.in_features} '
+        architecture = (f'inputs/team={model.joint_hidden.in_features} outputs/team=6 critic=team' if model.centralized
+                        else f'inputs/drone={model.local_hidden.in_features}')
+        print(f'Observation version={model.version} {architecture} '
               f'control_hz={int(model.control_hz)} low_level={low_level}', flush=True)
     preview = None
     if not (args.eval or args.no_preview):
@@ -803,7 +916,8 @@ def main(argv=None):
         reactive = isinstance(model, PosePolicy) and bool(model.reactive_control)
         with Games(cfg["workers"], bug_count, optimized=optimized, abilities=abilities,
                    control_hz=hz, reactive_control=reactive,
-                   formation=isinstance(model, PosePolicy) and model.version >= 6) as games:
+                   formation=isinstance(model, PosePolicy) and model.version >= 6,
+                   central=getattr(model, 'centralized', False)) as games:
             if not args.eval:
                 train(model, games, cfg, args.device, args.checkpoint)
             evaluate(model.eval(), games, cfg, args.device, args.eval_mode)

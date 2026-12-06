@@ -29,8 +29,49 @@ function setPoseTargets(poses, now = performance.now()) {
   });
 }
 
+const fireTargetPools=new WeakMap();
+function selectFireTarget(drone) {
+  let cache=fireTargetPools.get(drone);
+  if (!cache) { cache={pool:[],points:[]}; fireTargetPools.set(drone,cache); }
+  const live=controllerBugs(),points=cache.points;
+  points.length=live.length;
+  let closest=null;
+  for (let i=0;i<live.length;i++) {
+    const bug=live[i],point=cache.pool[i] || (cache.pool[i]={});
+    point.entity=bug.entity ?? bug; point.dx=bug.x-drone.x; point.dy=bug.y-drone.y;
+    point.squared=point.dx*point.dx+point.dy*point.dy; point.order=i; points[i]=point;
+    if (!closest || distanceLess(point.dx,point.dy,point.squared,closest.dx,closest.dy,closest.squared)) closest=point;
+  }
+  if (!closest) return null;
+  if (Math.hypot(closest.dx,closest.dy) <= fireSafeDistance) return closest.entity;
+
+  // Each actual target defines a candidate firing direction. Count its angular
+  // cone using a sorted circular sweep, with no fixed-sector boundary seams.
+  for (const point of points) point.angle=Math.atan2(point.dy,point.dx);
+  points.sort((a,b)=>a.angle-b.angle || a.order-b.order);
+  const count=points.length,tau=2*Math.PI,half=fireDensityCone/2;
+  let left=0,right=0,best=null,bestCount=-1;
+  for (let i=0;i<count;i++) {
+    const point=points[i],center=point.angle+tau;
+    while (left<3*count && points[left%count].angle+Math.floor(left/count)*tau < center-half-1e-12) left++;
+    if (right<left) right=left;
+    while (right<3*count && points[right%count].angle+Math.floor(right/count)*tau <= center+half+1e-12) right++;
+    const crowd=right-left;
+    if (crowd < bestCount) continue;
+    let prefer=crowd > bestCount;
+    if (!prefer) {
+      prefer=distanceLess(point.dx,point.dy,point.squared,best.dx,best.dy,best.squared);
+      if (!prefer && !distanceLess(best.dx,best.dy,best.squared,point.dx,point.dy,point.squared)) {
+        prefer=point.order < best.order;
+      }
+    }
+    if (prefer) { best=point; bestCount=crowd; }
+  }
+  return best.entity;
+}
+
 function aimByRules(drone,now,dt,previous,dx,dy) {
-  const enemy = nearest(drone.x,drone.y);
+  const enemy = selectFireTarget(drone);
   const moving = Math.hypot(dx,dy) > 1e-6;
   if (!enemy) {
     if (moving) drone.bearing = Math.atan2(dy,dx);

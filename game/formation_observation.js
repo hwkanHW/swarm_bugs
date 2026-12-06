@@ -50,6 +50,10 @@ function formationTeamObservation(now) {
   const arena=[Math.min(innerWidth/1600,1.5),Math.min(innerHeight/1000,1.5)];
   const incoming=shots.filter(shot=>shot.blue);
   const threats=drones.flatMap(drone=>formationThreatSummary(drone,incoming));
+  // The centralized policy consumes this shared state once, without identities.
+  if (formation?.observationVersion >= 5) {
+    return [...states,...arena,...abilities,...grid,...threats];
+  }
   // The compatibility prefix supplies positions and online masks to the trainer.
   // Only the following 99-field blocks enter the network.
   const team=Array(34).fill(0);

@@ -103,7 +103,7 @@ function prepareControllerQueries() {
   live.length=0; incoming.length=0;
   for (const bug of bugs) if (bug.active) {
     const item=liveBugPool[live.length] || (liveBugPool[live.length]={});
-    item.x=bug.x; item.y=bug.y; live.push(item);
+    item.entity=bug; item.x=bug.x; item.y=bug.y; live.push(item);
   }
   for (const shot of shots) if (shot.blue) {
     const item=incomingPool[incoming.length] || (incomingPool[incoming.length]={});

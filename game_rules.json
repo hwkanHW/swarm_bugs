@@ -1,4 +1,6 @@
 {
-  "drone_projectile_speed_per_upgrade": 0.25,
-  "bug_speed_multiplier": 1.2
+  "drone_projectile_speed_per_upgrade": 1.0,
+  "bug_speed_multiplier": 0.25,
+  "fire_safe_distance_px": 500,
+  "fire_density_cone_degrees": 20
 }

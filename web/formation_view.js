@@ -7,7 +7,7 @@
   }
   // Keep double precision and accumulation order identical to the JSON evaluator.
   const layers=Object.create(null);
-  for (const name of ['hidden','actor','local_hidden','local_actor','pose_actor']) {
+  for (const name of ['hidden','actor','local_hidden','local_actor','pose_actor','joint_hidden','joint_actor']) {
     const rows=weights[name+'.weight'];
     if (!rows) continue;
     const width=rows[0].length, data=new Float64Array(rows.length*width);
@@ -27,6 +27,33 @@
   function activate(values) {
     for (let i=0;i<values.length;i++) values[i]=Math.tanh(values[i]);
     return values;
+  }
+  if (weights['joint_actor.weight']) {
+    const features=new Float64Array(layers.joint_hidden.width),draw=new Uint32Array(2);
+    const deviations=weights.joint_log_std.map(v=>Math.exp(Math.max(-3,Math.min(1,v))));
+    window.wbFormation={
+      observationVersion:5,
+      controlHz:weights.control_hz ?? 1,
+      reactiveControl:Boolean(weights.reactive_control ?? 0),
+      choose(obs) {
+        for (let j=0;j<features.length;j++) features[j]=obs[j];
+        const mean=linear(activate(linear(features,'joint_hidden')),'joint_actor');
+        const action=deviations.map((std,j)=>{
+          crypto.getRandomValues(draw);
+          const u=(draw[0]+.5)/4294967296,v=(draw[1]+.5)/4294967296;
+          return mean[j]+std*Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v);
+        });
+        const poses=[];
+        for (let i=0;i<3;i++) {
+          poses.push(obs[i*6] ? [
+            Math.max(0,Math.min(1,obs[i*6+1]+.25*Math.tanh(action[i*2]))),
+            Math.max(0,Math.min(1,obs[i*6+2]+.25*Math.tanh(action[i*2+1])))
+          ] : [0,0]);
+        }
+        return {poses};
+      }
+    };
+    return;
   }
   const observationTeamSize = 34;
   const localInputs = weights['local_hidden.weight']

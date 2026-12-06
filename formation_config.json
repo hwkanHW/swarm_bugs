@@ -4,7 +4,7 @@
   "envs": 50,
   "train_seconds": 120,
   "workers": 8,
-  "observation_profile": "formation",
+  "observation_profile": "central",
   "control_hz": 1,
   "reactive_control": true,
   "epochs": 4,

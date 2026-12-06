@@ -8,6 +8,12 @@ function gameSource() {
       !Number.isFinite(rules.bug_speed_multiplier) || rules.bug_speed_multiplier <= 0) {
     throw new Error('Game rules require a nonnegative projectile upgrade bonus and a positive bug speed multiplier.');
   }
+  const fireSafeDistance = rules.fire_safe_distance_px ?? 200;
+  const fireDensityCone = rules.fire_density_cone_degrees ?? 60;
+  if (!Number.isFinite(fireSafeDistance) || fireSafeDistance < 0 ||
+      !Number.isFinite(fireDensityCone) || fireDensityCone <= 0 || fireDensityCone > 180) {
+    throw new Error('Fire rules require a nonnegative safety distance and a density cone in (0,180] degrees.');
+  }
   let source = fs.readFileSync(path.join(__dirname,
     '../../umi_physical_validation/scripts/tools/workbench_bug.js'), 'utf8');
   const marker = '...positions, ...spacing, ...threats, ...drones.flatMap';
@@ -75,6 +81,8 @@ function gameSource() {
      `  const pelletSpeed = 460;
   const bugSpeedMultiplier = ${rules.bug_speed_multiplier};
   const projectileSpeedPerUpgrade = ${rules.drone_projectile_speed_per_upgrade};
+  const fireSafeDistance = ${fireSafeDistance};
+  const fireDensityCone = ${fireDensityCone}*Math.PI/180;
   function hunterPelletSpeed(drone) {
     return pelletSpeed*(1+projectileSpeedPerUpgrade*upgradeProgress(drone.kills));
   }
